@@ -6,9 +6,19 @@
   <title>Hello World · 模拟器</title>
   <style>
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #fff; font-family: system-ui, sans-serif; }
-    .phone { position: relative; width: min(340px, calc(100vw - 24px)); min-height: 550px; padding: 7px; border: 2px solid #1d2735; border-radius: 28px; background: #1d2735; box-shadow: 0 12px 32px #26354b33; }
+    .phone {
+      position: relative;
+      /* Leave 12px around the frame and 9px per side for the bezel. */
+      width: min(280px, calc(100vw - 42px));
+      max-width: calc((100dvh - 42px) * var(--aspect, 0.45));
+      padding: 7px;
+      border: 2px solid #1d2735;
+      border-radius: 28px;
+      background: #1d2735;
+      box-shadow: 0 12px 32px #26354b33;
+    }
     canvas { display: none; width: 100%; height: auto; border-radius: 18px; touch-action: manipulation; cursor: pointer; }
-    .message { min-height: 530px; display: grid; place-items: center; padding: 20px; border-radius: 18px; background: #f5f5fa; color: #26354b; text-align: center; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .message { min-height: min(530px, calc(100dvh - 82px)); display: grid; place-items: center; padding: 20px; border-radius: 18px; background: #f5f5fa; color: #26354b; text-align: center; white-space: pre-wrap; overflow-wrap: anywhere; }
     .toast { display: none; position: absolute; left: 20px; right: 20px; bottom: 24px; padding: 10px; border-radius: 10px; background: #26354b; color: #fff; text-align: center; }
   </style>
 </head>
@@ -22,11 +32,15 @@
     const screen = document.getElementById("screen");
     const message = document.getElementById("message");
     const toast = document.getElementById("toast");
-    const renderer = screen.getContext("bitmaprenderer");
-    const context = renderer || screen.getContext("2d", {alpha: false});
+    const context = screen.getContext("2d", {alpha: false});
     let socket;
+    let epoch;
     let retryDelay = 250;
     let toastTimer;
+    let video = false;
+    let pointer = null;
+    let move = null;
+    let moveFrame;
 
     function showTapError(text) {
       toast.textContent = text;
@@ -41,12 +55,144 @@
       message.textContent = text;
     }
 
+    function draw(frame, width, height) {
+      if (screen.width !== width || screen.height !== height) {
+        screen.width = width;
+        screen.height = height;
+        screen.parentElement.style.setProperty("--aspect", width / height);
+      }
+      context.drawImage(frame, 0, 0);
+      message.style.display = "none";
+      screen.style.display = "block";
+      screen.style.touchAction = video ? "none" : "manipulation";
+    }
+
+    function position(event) {
+      const bounds = screen.getBoundingClientRect();
+      const clamp = n => Math.max(0, Math.min(1, n));
+      return {x: clamp((event.clientX - bounds.left) / bounds.width),
+              y: clamp((event.clientY - bounds.top) / bounds.height)};
+    }
+
+    function sendTouch(action, point) {
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({epoch, action, ...point}));
+      }
+    }
+
+    function flushMove() {
+      cancelAnimationFrame(moveFrame);
+      if (move) sendTouch("move", move);
+      move = null;
+    }
+
+    function release(event) {
+      if (pointer === null) return;
+      flushMove();
+      if (event) sendTouch("up", position(event));
+      else sendTouch("cancel", {x: 0, y: 0});
+      pointer = null;
+    }
+
+    screen.addEventListener("pointerdown", event => {
+      if (!video || pointer !== null || !event.isPrimary || event.button !== 0) return;
+      pointer = event.pointerId;
+      screen.setPointerCapture(pointer);
+      sendTouch("down", position(event));
+    });
+    screen.addEventListener("pointermove", event => {
+      if (pointer !== event.pointerId) return;
+      if (!move) moveFrame = requestAnimationFrame(flushMove);
+      move = position(event);
+    });
+    screen.addEventListener("pointerup", event => {
+      if (pointer === event.pointerId) release(event);
+    });
+    for (const type of ["pointercancel", "lostpointercapture"]) {
+      screen.addEventListener(type, event => {
+        if (pointer === event.pointerId) release();
+      });
+    }
+    screen.addEventListener("contextmenu", event => event.preventDefault());
+    window.addEventListener("blur", () => release());
+    window.addEventListener("pagehide", () => release());
+    screen.addEventListener("click", event => {
+      if (!video && socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({epoch, ...position(event)}));
+      }
+    });
+
     function connect() {
-      const url = new URL("/api/stream", location.href);
+      const url = new URL("/api/video", location.href);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       const ws = socket = new WebSocket(url);
+      epoch = undefined;
+      ws.binaryType = "arraybuffer";
       let sequence = 0;
       let displayed = 0;
+      let decoder;
+      let configuring;
+      let cancelConfig;
+      let generation = 0;
+      let timeout;
+      let recovering = false;
+      let failed = false;
+
+      function closeDecoder() {
+        generation++;
+        cancelConfig?.();
+        cancelConfig = null;
+        if (decoder && decoder.state !== "closed") decoder.close();
+        decoder = configuring = null;
+      }
+
+      function waitForFrame() {
+        // Resets and new keyframes share one deadline until a frame is drawn.
+        timeout ??= setTimeout(() => fallback("timeout"), 5000);
+      }
+
+      function clearDeadline() {
+        clearTimeout(timeout);
+        timeout = null;
+        recovering = false;
+      }
+
+      function stopVideo() {
+        closeDecoder();
+        clearDeadline();
+        video = false;
+      }
+
+      function fallback(reason) {
+        if (failed || ws !== socket) return;
+        failed = true;
+        release();
+        stopVideo();
+        showStatus("正在切换到 PNG…");
+        if (ws.readyState === WebSocket.OPEN) ws.send(reason);
+      }
+
+      async function configure({codec, width, height}, id) {
+        if (typeof VideoDecoder === "undefined") return fallback("unsupported");
+        const config = {codec, codedWidth: width, codedHeight: height, optimizeForLatency: true};
+        const {supported} = await VideoDecoder.isConfigSupported(config);
+        if (id !== generation) return;
+        if (!supported) return fallback("unsupported");
+        decoder = new VideoDecoder({
+          output(frame) {
+            try {
+              if (id !== generation) return;
+              draw(frame, frame.displayWidth, frame.displayHeight);
+              clearDeadline();
+            } finally {
+              frame.close();
+            }
+          },
+          error() { if (id === generation) fallback("decode"); }
+        });
+        decoder.configure(config);
+      }
+
       ws.onmessage = async ({data}) => {
         retryDelay = 250;
         if (typeof data === "string") {
@@ -54,46 +200,72 @@
           if (update.error) showTapError(update.error);
           if (update.status) {
             displayed = ++sequence;
+            release();
+            stopVideo();
+            epoch = update.epoch;
             showStatus(update.status);
+          } else if (update.codec && !failed) {
+            epoch = update.epoch;
+            closeDecoder();
+            video = true;
+            waitForFrame();
+            const id = generation;
+            const canceled = new Promise(resolve => { cancelConfig = resolve; });
+            configuring = Promise.race([canceled, configure(update, id)])
+              .catch(() => { if (id === generation) fallback("decode"); });
           }
           return;
         }
         const current = ++sequence;
+        const ack = epoch === undefined ? "ack" : "ack:" + epoch;
         let bitmap;
+        // PNG starts with 0x89. A video packet starts with its flags and PTS.
+        const png = new Uint8Array(data)[0] === 0x89;
         try {
-          bitmap = await createImageBitmap(data);
-          if (ws !== socket || current <= displayed) return;
-          displayed = current;
-          if (screen.width !== bitmap.width || screen.height !== bitmap.height) {
-            screen.width = bitmap.width;
-            screen.height = bitmap.height;
+          if (!png) {
+            if (!configuring) return;
+            const pending = configuring;
+            await pending;
+            if (pending !== configuring || !decoder) return;
+            const flags = new DataView(data).getBigUint64(0);
+            const key = (flags & (1n << 62n)) !== 0n;
+            if (decoder.decodeQueueSize >= 6) {
+              if (recovering) return fallback("decode");
+              recovering = true;
+              closeDecoder();
+              waitForFrame();
+              ws.send("reset");
+              return;
+            }
+            waitForFrame();
+            decoder.decode(new EncodedVideoChunk({
+              type: key ? "key" : "delta",
+              timestamp: Number(flags & ((1n << 62n) - 1n)),
+              data: new Uint8Array(data, 8)
+            }));
+          } else {
+            bitmap = await createImageBitmap(new Blob([data], {type: "image/png"}));
+            if (ws !== socket || current <= displayed) return;
+            displayed = current;
+            draw(bitmap, bitmap.width, bitmap.height);
           }
-          if (renderer) renderer.transferFromImageBitmap(bitmap);
-          else context.drawImage(bitmap, 0, 0);
-          message.style.display = "none";
-          screen.style.display = "block";
         } catch {
-          ws.close();
+          if (!png) fallback("decode");
+          else ws.close();
         } finally {
           bitmap?.close();
-          if (ws.readyState === WebSocket.OPEN) ws.send("ack");
+          if (ws.readyState === WebSocket.OPEN) ws.send(ack);
         }
       };
       ws.onclose = () => {
         socket = null;
+        release();
+        stopVideo();
         showStatus("正在重新连接模拟器…");
         setTimeout(connect, retryDelay);
         retryDelay = Math.min(4000, retryDelay * 2);
       };
     }
-
-    screen.addEventListener("click", event => {
-      if (socket?.readyState !== WebSocket.OPEN) return;
-      const bounds = screen.getBoundingClientRect();
-      const x = (event.clientX - bounds.left) / bounds.width;
-      const y = (event.clientY - bounds.top) / bounds.height;
-      socket.send(JSON.stringify({x, y}));
-    });
     connect();
   </script>
 </body>

@@ -14,3 +14,5 @@
 .cxx
 local.properties
 __pycache__/
+
+/preview/tests/node_modules/
