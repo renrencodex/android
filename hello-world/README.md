@@ -1,5 +1,7 @@
 # 在 Ubuntu Server 上开发 Hello World
 
+本项目由[人人Codex平台](https://renrencodex.com)开发，采用 [Apache License 2.0](../LICENSE)。分发源码或 APK 时请保留 [NOTICE](../NOTICE) 中的适用署名，详见[分发说明](../README.md#许可证与分发署名)。
+
 开发环境为 **Ubuntu Server 26.04 LTS（x86_64，无桌面环境）**。服务器通过命令行构建 APK，在无窗口模拟器中运行 App。浏览器只在本地电脑上使用，服务器无需安装桌面、浏览器或图形化开发工具。
 
 | 目标 | 需要的步骤 |
@@ -130,6 +132,14 @@ ls -lh app/build/outputs/apk/debug/app-debug.apk
 如果已有 `local.properties`，检查其中的 `sdk.dir` 是否与 `ANDROID_HOME` 指向同一目录。该文件仅用于当前机器，Git 已忽略它。
 
 首次构建时，Gradle Wrapper 会下载 Gradle 和项目依赖。服务器需要能够访问 Gradle 分发站点、Google Maven 和 Maven Central 等仓库。看到 `BUILD SUCCESSFUL` 后，调试包位于项目目录下的 **`app/build/outputs/apk/debug/app-debug.apk`**。
+
+Gradle 从仓库根目录读取 `LICENSE` 和 `NOTICE`，将它们打包到 APK 的 `assets/` 目录。分发源码时请保留这两个文件和 `hello-world/` 的相对位置。分发前可以在 `hello-world/` 下逐字节核对 APK 中的文件，两条命令均无输出且退出码为 0 表示内容一致。
+
+```bash
+apk=app/build/outputs/apk/debug/app-debug.apk
+unzip -p "$apk" assets/LICENSE | cmp - ../LICENSE
+unzip -p "$apk" assets/NOTICE | cmp - ../NOTICE
+```
 
 ## 4. 在本地浏览器操作服务器上的 App
 

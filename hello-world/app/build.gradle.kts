@@ -39,6 +39,25 @@ android {
   }
 }
 
+// Keep the APK's license and attribution in sync with the source distribution.
+abstract class CopyProjectNotices : DefaultTask() {
+  @get:InputFiles abstract val notices: ConfigurableFileCollection
+  @get:OutputDirectory abstract val outputDir: DirectoryProperty
+
+  @TaskAction
+  fun copyNotices() {
+    notices.forEach { it.copyTo(outputDir.file(it.name).get().asFile, overwrite = true) }
+  }
+}
+
+androidComponents.onVariants { variant ->
+  val taskName = "copy${variant.name.replaceFirstChar(Char::uppercase)}ProjectNotices"
+  val copyNotices = tasks.register<CopyProjectNotices>(taskName) {
+    notices.from(rootProject.file("../LICENSE"), rootProject.file("../NOTICE"))
+  }
+  variant.sources.assets?.addGeneratedSourceDirectory(copyNotices, CopyProjectNotices::outputDir)
+}
+
 kotlin {
   jvmToolchain(17)
 }
