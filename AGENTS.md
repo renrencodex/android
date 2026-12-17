@@ -9,18 +9,18 @@
 
 ## 工具链与构建
 
-- 使用 JDK 17，Android SDK 位于 `/root/Android/Sdk`。
+- 开发机是无桌面环境的 Ubuntu Server 26.04 LTS（x86_64）。在服务器终端使用 Android CLI、JDK 17 和项目自带的 Gradle Wrapper。本机 SDK 位于 `/root/Android/Sdk`，其他账户按 `$ANDROID_HOME` 定位。
 - 在 `hello-world/` 目录执行 `./gradlew assembleDebug`。相对于本工作区，生成的 APK 位于 `hello-world/app/build/outputs/apk/debug/app-debug.apk`。
 - 项目使用 `compileSdk = 36` 和 `targetSdk = 36`。当前 Android CLI 模板生成的配置使用 37，但它要求的 `platforms/android-37` 包在此环境中不可用。调整 SDK 版本前，先确认对应包可用，并实际构建验证。
 - `hello-world/local.properties` 包含本机 SDK 的绝对路径，不应作为可移植的项目配置。
 
 ## 浏览器交互预览
 
-- 浏览器交互预览在无界面的 Android 36 模拟器中运行真实 APK。在 `hello-world/` 目录执行 `python3 preview/device.py`，然后在本机浏览器打开 `http://127.0.0.1:8766/`；远程访问时使用端口转发。
-- 此功能需要 SDK 包 `emulator` 和 `system-images/android-36/default/x86_64`。服务会创建 `hello_world_api36` 虚拟设备、构建并安装 App，再将浏览器点击映射为模拟器点击。
-- 修改 App 界面时保持预览服务运行。源代码变化会触发重新构建和安装；完成前须确认 `/api/status` 返回 `ready: true` 且没有错误，查看 `/api/frame`，并在模拟器中验证改动后的交互。
-- 浏览器页面位于 `hello-world/preview/device.html`。它会刷新模拟器画面，并显示构建或设备错误；如果 App 离开前台，服务会重新打开它。
-- 默认只让交互服务监听本机回环地址；添加访问控制后才能将它暴露到网络。
+- 在服务器的 `hello-world/` 目录执行 `python3 preview/device.py`。从本地电脑通过 SSH 或开发平台转发服务器的 `127.0.0.1:8766` 到本地同一端口，再用本地浏览器打开 `http://127.0.0.1:8766/`。具体命令见 [开发文档](hello-world/README.md)。
+- 交互预览使用 KVM 和 SDK 包 `platform-tools`、`cmdline-tools/latest`、`emulator`、`system-images/android-36/default/x86_64`。服务会在无窗口的 `hello_world_api36` 模拟器中运行真实 APK，并将浏览器点击映射为模拟器点击。
+- 修改 App 界面时保持预览服务运行。源代码变化会触发重新构建和安装。完成前须确认 `/api/status` 返回 `ready: true` 且没有错误，查看 `/api/frame`，并在模拟器中验证改动后的交互。
+- 浏览器页面位于 `hello-world/preview/device.html`。它会刷新模拟器画面，并显示构建或设备错误。如果 App 离开前台，服务会重新打开它。
+- 默认只让交互服务监听服务器回环地址。添加访问控制后才能将它暴露到网络。
 
 ## 设备兼容性
 

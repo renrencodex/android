@@ -1,10 +1,18 @@
-# Hello World Android 开发文档
+# 在 Ubuntu Server 上开发 Hello World
 
-本文说明如何在 **Linux x86_64（以 Ubuntu 26.04 为例）** 上安装开发环境、构建项目、运行模拟器，以及通过浏览器预览和操作 App。项目也可以用 Android Studio 打开；下文的命令行流程不依赖图形界面。
+开发环境为 **Ubuntu Server 26.04 LTS（x86_64，无桌面环境）**。服务器通过命令行构建 APK，在无窗口模拟器中运行 App。浏览器只在本地电脑上使用，服务器无需安装桌面、浏览器或图形化开发工具。
+
+| 目标 | 需要的步骤 |
+| --- | --- |
+| 生成调试 APK | [安装构建工具](#2-在服务器上安装构建工具)，然后[构建 APK](#3-获取源码并构建-apk)，无需模拟器或 KVM |
+| 在本地浏览器操作 App | 构建后[配置无窗口模拟器和端口转发](#4-在本地浏览器操作服务器上的-app) |
+| 把 APK 下载到本地或安装到手机 | 构建后直接看[下载与安装](#5-下载-apk-和安装到手机) |
+
+下文默认在**服务器的 Bash 终端**执行命令。标有**本地电脑**的命令在你使用浏览器的电脑上执行。示例中的 `dev@server.example.com` 需要换成实际的 SSH 用户名和服务器地址。
 
 ## 1. 项目概况
 
-这是一个 Kotlin + Jetpack Compose 的单模块 Android App。启动后显示 “Hello, World!” 和“点击我”按钮；点击按钮会增加计数并弹出显示点击次数的对话框。
+这是一个用 Kotlin 和 Jetpack Compose 编写的单模块 Android App。启动后显示“Hello, World!”和“点击我”按钮。点击按钮会增加计数并弹出对话框。
 
 | 项目配置 | 当前值 | 配置位置 |
 | --- | --- | --- |
@@ -14,11 +22,11 @@
 | Java 工具链 | JDK 17 | `app/build.gradle.kts` |
 | Gradle | 9.1.0，项目 Wrapper 自动下载 | `gradle/wrapper/gradle-wrapper.properties` |
 | Android Gradle Plugin / Kotlin | 9.0.1 / 2.3.20 | `gradle/libs.versions.toml` |
-| 浏览器交互预览 | `http://127.0.0.1:8766/` | `preview/device.py` |
+| 服务器预览监听地址 | `127.0.0.1:8766` | `preview/device.py` |
 
 这些版本是当前项目的配置，不需要安装全局 Gradle。项目使用的 Compose 和其他依赖版本以 `gradle/libs.versions.toml` 为准。
 
-主要文件：
+### 主要文件
 
 ```text
 hello-world/
@@ -33,203 +41,219 @@ hello-world/
     └── device.html                                               # 带手机框的交互页面
 ```
 
-`ui/main/` 和 `Navigation*.kt` 中还有模板生成的示例代码；当前启动路径是 `MainActivity` → `HelloWorldScreen()`。修改实际首页时应编辑 `MainActivity.kt`。
+`ui/main/` 和 `Navigation*.kt` 中还有模板生成的示例代码。当前启动路径是 `MainActivity` → `HelloWorldScreen()`。修改实际首页时应编辑 `MainActivity.kt`。
 
-## 2. 首次安装开发环境
+## 2. 在服务器上安装构建工具
 
-### 2.1 主机条件与基础软件
+### 2.1 安装基础软件
 
-本项目的交互预览使用 Android 36 的 x86_64 模拟器。主机需要 x86_64 架构、可用的 KVM，以及足够的内存和磁盘空间。本环境用约 8 GiB 内存运行；SDK、虚拟设备和 Gradle 缓存合计占用数 GiB，首次构建会比后续增量构建慢。[Android 官方的模拟器加速说明](https://developer.android.com/studio/run/emulator-acceleration)介绍了虚拟化要求。
-
-在 Ubuntu 上安装 JDK、Python、下载工具及这台无桌面主机实际需要的模拟器共享库：
+在**本地电脑**执行以下命令登录服务器。已经打开服务器终端或使用开发平台终端时，跳过这一步。
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y openjdk-17-jdk-headless python3 curl unzip \
-  libx11-xcb1 libpulse0 libdrm2 libxi6 libxkbfile1
-java -version
-javac -version
-python3 --version
+ssh dev@server.example.com
 ```
 
-如果当前账户已经是 `root`，执行上面的 `apt-get` 命令时去掉 `sudo`。安装完成后，`java` 和 `javac` 应显示版本 17。
+在**服务器**上使用同一个开发账户安装 Android 工具、构建和启动预览。安装系统软件包需要管理员权限。如果已经以 `root` 登录，省略文中命令的 `sudo`。
 
-如果机器同时安装了多个 JDK，可显式选择 Ubuntu 的 JDK 17：
+```bash
+uname -m
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl git unzip openjdk-17-jdk-headless
+```
+
+确认 `uname -m` 输出 `x86_64`。下文的 JDK 路径、CLI 安装包和模拟器镜像都对应这个架构。
+
+### 2.2 配置 Bash 和 Android CLI
+
+在服务器上执行下面三行，并把它们加入当前账户的 `~/.bashrc`，让后续 SSH 会话也能找到工具。已有 SDK 时，将 `ANDROID_HOME` 改为实际目录。
 
 ```bash
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
-export PATH="$JAVA_HOME/bin:$PATH"
+export ANDROID_HOME="$HOME/Android/Sdk"
+export PATH="$HOME/.local/bin:$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
 ```
 
-检查硬件加速设备：
-
-```bash
-ls -l /dev/kvm
-test -r /dev/kvm && test -w /dev/kvm && echo 'KVM 可用'
-```
-
-普通 Linux 用户如果无权访问 `/dev/kvm`，可加入 `kvm` 组并重新登录：
-
-```bash
-sudo usermod -aG kvm "$USER"
-```
-
-在虚拟机或容器中，还需要宿主机提供嵌套虚拟化或透传 `/dev/kvm`；仅安装软件包不能代替硬件支持。
-
-### 2.2 安装 Android CLI
-
-本项目使用 [Android CLI](https://developer.android.com/tools/agents/android-cli) 管理 SDK。Linux x86_64 安装命令：
+安装 [Android CLI](https://developer.android.com/tools/agents/android-cli) 并初始化。已完成 `android init` 的账户可跳过这一步。
 
 ```bash
 curl -fsSL https://dl.google.com/android/cli/latest/linux_x86_64/install.sh | bash
-export PATH="$HOME/.local/bin:$PATH"
-android --version
 android init
 ```
 
-将 `export PATH=...` 加入自己的 `~/.bashrc`，以便新终端也能找到 `android`。`android init` 用于初始化 Android CLI 的开发辅助资源；同一台机器通常只需运行一次。若 CLI 已安装，直接检查 `android --version` 和 `android info` 即可。
-
-### 2.3 安装本项目需要的 Android SDK 包
-
-下面的包名与项目的 API 36 配置、`preview/device.py` 中的模拟器镜像要求对应。Android CLI 的包管理用法见 [官方 SDK 工具文档](https://developer.android.com/tools/sdkmanager)。
+检查 Java 和 CLI。两个 Java 版本应为 17，`android info` 中的 `sdk` 应与 `ANDROID_HOME` 一致。本工作区的 SDK 路径是 `/root/Android/Sdk`。
 
 ```bash
-android sdk install cmdline-tools/latest
-android sdk install platform-tools
-android sdk install build-tools/36.0.0
+java -version
+javac -version
+android --version
+android info
+```
+
+### 2.3 安装 Android SDK
+
+`android init` 用于初始化 CLI 环境。项目指定的 API 36 和构建工具需要单独安装。安装时按终端提示阅读并接受所需许可。
+
+```bash
 android sdk install platforms/android-36
+android sdk install build-tools/36.0.0
+android sdk install platform-tools
+android sdk list
+adb version
+```
+
+`platform-tools` 提供 ADB，供模拟器和真机调试使用。如果只需要生成 APK，完成下一节即可。
+
+## 3. 获取源码并构建 APK
+
+首次在新服务器上获取源码时执行以下命令。已有仓库时跳过克隆。
+
+```bash
+mkdir -p "$HOME/workspace"
+git clone https://github.com/renrencodex/android.git "$HOME/workspace/android"
+```
+
+进入包含 `gradlew` 的项目目录。本工作区的完整路径为 `/root/workspace/android/hello-world`。
+
+```bash
+cd "$HOME/workspace/android/hello-world"
+if [ ! -f local.properties ]; then
+  printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+fi
+./gradlew assembleDebug
+ls -lh app/build/outputs/apk/debug/app-debug.apk
+```
+
+如果已有 `local.properties`，检查其中的 `sdk.dir` 是否与 `ANDROID_HOME` 指向同一目录。该文件仅用于当前机器，Git 已忽略它。
+
+首次构建时，Gradle Wrapper 会下载 Gradle 和项目依赖。服务器需要能够访问 Gradle 分发站点、Google Maven 和 Maven Central 等仓库。看到 `BUILD SUCCESSFUL` 后，调试包位于项目目录下的 **`app/build/outputs/apk/debug/app-debug.apk`**。
+
+## 4. 在本地浏览器操作服务器上的 App
+
+```text
+本地电脑                                      Ubuntu Server
+浏览器 → 127.0.0.1:8766 ── SSH 端口转发 ──→ 127.0.0.1:8766 → device.py → ADB → 无窗口模拟器
+```
+
+### 4.1 服务器安装预览依赖
+
+预览脚本使用 Python 3 标准库。模拟器即使在无窗口模式下也要加载一些系统共享库。安装这些库即可，无需启动显示服务。
+
+```bash
+sudo apt-get install -y python3 libx11-xcb1 libpulse0 libdrm2 libxi6 libxkbfile1
+android sdk install cmdline-tools/latest
 android sdk install emulator
 android sdk install system-images/android-36/default/x86_64
-android info
+python3 --version
 android sdk list
 ```
 
-安装时按提示接受 Android SDK 许可。如果构建提示许可未接受，可执行：
+脚本用 `cmdline-tools/latest/bin/avdmanager` 创建虚拟设备。请安装上面指定的 `default/x86_64` 镜像。
+
+### 4.2 服务器检查 KVM
 
 ```bash
-"$HOME/Android/Sdk/cmdline-tools/latest/bin/sdkmanager" --licenses
-```
-
-当前机器的 SDK 位于 `/root/Android/Sdk`；普通用户默认路径通常是 `$HOME/Android/Sdk`。如果 SDK 在其他位置，应设置 `ANDROID_HOME`，并让项目的 `local.properties` 指向同一目录：
-
-```bash
-export ANDROID_HOME="$HOME/Android/Sdk"
-export PATH="$HOME/.local/bin:$ANDROID_HOME/platform-tools:$PATH"
-cd hello-world
-printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
-```
-
-如果使用本项目提供的 ZIP，可先在 ZIP 所在目录执行 `unzip hello-world-android-studio.zip`，再 `cd hello-world`。上面代码中的 `cd hello-world` 指从源码包的上一级目录进入项目；若已经在项目目录，就不用重复执行。`local.properties` 是本机配置，已被 `.gitignore` 排除，不要把其他机器的绝对路径提交到项目中。可将两个 `export` 命令加入 `~/.bashrc`。
-
-最后检查模拟器程序及 KVM：
-
-```bash
-"$ANDROID_HOME/emulator/emulator" -version
+ls -l /dev/kvm
+id -nG
 "$ANDROID_HOME/emulator/emulator" -accel-check
 ```
 
-在当前机器上，`-accel-check` 输出 `KVM ... is installed and usable`。
+看到 `KVM (version 12) is installed and usable.` 或类似输出，说明当前账户可以使用加速。脚本给模拟器分配 2 个虚拟 CPU 和 2048 MiB 内存，服务器还要留出 Gradle 构建所需的内存和磁盘空间。本工作区所在服务器约有 8 GiB 内存。
 
-### 2.4 可选：安装 Android Studio
+- 如果 `/dev/kvm` 属于 `kvm` 组且当前账户没有读写权限，执行 `sudo usermod -aG kvm "$USER"`。退出后重新登录，重新检查加速。
+- 如果没有 `/dev/kvm`，检查主机虚拟化设置和 KVM 内核模块。云主机需确认实例支持嵌套虚拟化，容器需由宿主机提供设备访问权限。参见 [Android 模拟器加速说明](https://developer.android.com/studio/run/emulator-acceleration)。
+- 如果服务器无法提供 KVM，可以按第 5 节下载 APK 到本地，在真机上验证。
 
-如果在有图形桌面的 Linux 电脑上开发，可从 [Android Studio 官方安装页](https://developer.android.com/studio/install)下载 Linux 压缩包，按官方说明解压并运行 `android-studio/bin/studio`，在首次启动向导中选择本项目使用的 Android SDK。然后在 IDE 中打开 `hello-world/`，等待 Gradle 同步，选择 `app` 在设备或模拟器上运行。
-
-当前无桌面服务器使用前述 CLI 流程即可。若要在同一台电脑上同时运行 Android Studio 和模拟器，请先核对官方安装页的图形界面、内存和磁盘要求。项目已移除 Compose `@Preview` 静态预览；IDE 中应运行 App 查看交互界面。
-
-## 3. 构建 APK
-
-从 `hello-world/` 项目目录执行：
+### 4.3 服务器启动预览
 
 ```bash
-./gradlew assembleDebug
-```
-
-构建成功后，调试 APK 在：
-
-```text
-app/build/outputs/apk/debug/app-debug.apk
-```
-
-首次构建会下载 Gradle 和 Maven 依赖，需要网络。`assembleDebug` 只证明 Android 工具链和代码能构建；实际交互仍要在模拟器或设备上验证。
-
-## 4. 在浏览器中运行真实 App
-
-从项目目录启动唯一的浏览器预览服务：
-
-```bash
+cd "$HOME/workspace/android/hello-world"
 python3 preview/device.py
 ```
 
-首次启动时，服务会创建名为 `hello_world_api36` 的 Pixel 6 虚拟设备，使用 Android 36 默认 x86_64 镜像；然后等待开机、执行 `assembleDebug`、安装 APK 并启动 App。浏览器访问：
+保持这个终端运行。首次启动时，服务自动创建名为 `hello_world_api36` 的 Pixel 6 虚拟设备，使用 `-no-window -no-audio -gpu swiftshader` 启动模拟器。它会等 Android 开机，再构建、安装并启动 App。已有同名模拟器在线时会直接复用。
 
-```text
-http://127.0.0.1:8766/
-```
-
-页面显示的是模拟器实时截图。点击手机画面时，网页把点击坐标发给服务，再由 ADB 点击模拟器，所以按钮和对话框是真实 App 的交互。启动期间页面会显示构建或开机状态；可用以下命令检查：
+另开一个**服务器终端**检查状态。服务已在运行时可以直接从这里开始。
 
 ```bash
+adb devices
 curl -fsS http://127.0.0.1:8766/api/status
-adb devices
 ```
 
-状态中 `ready: true`、`error` 为空，且 `width`、`height` 大于 0 时即可交互。浏览器会自动获取新画面，不用手动刷新。服务监视 `app/src/main/`、`app/build.gradle.kts` 和 `gradle/libs.versions.toml`；这些文件变化后，会重新构建、安装和启动 App，运行中的计数等页面状态会重置。修改 `preview/device.py` 后需要重启 Python 服务；修改 `preview/device.html` 后刷新浏览器页面即可。
-
-服务默认只监听 `127.0.0.1`。如果在另一台机器的浏览器上访问，可通过 SSH 转发端口：
+`adb devices` 应列出状态为 `device` 的模拟器。等到 `ready` 为 `true`、`error` 为空且 `width` 和 `height` 大于 0 后，可以在服务器上保存当前画面。
 
 ```bash
-ssh -L 8766:127.0.0.1:8766 用户名@开发机地址
+curl -fsS http://127.0.0.1:8766/api/frame -o /tmp/hello-world-frame.png
 ```
 
-然后在本机浏览器打开 `http://127.0.0.1:8766/`。`/api/tap` 能控制模拟器，保持服务在回环地址上，通过可信的端口转发访问。终端按 `Ctrl+C` 停止预览服务；若模拟器由该服务启动，服务退出时也会停止它。
+如果取图返回 `503 Screen not ready`，请检查上面的状态接口。模拟器开机或 App 重建完成后再取图。
 
-### 预览服务接口
+### 4.4 本地电脑建立 SSH 隧道
 
-| 路径 | 用途 |
-| --- | --- |
-| `GET /` | 手机框页面，即 `preview/device.html` |
-| `GET /api/status` | 构建、设备和截图状态 |
-| `GET /api/frame` | 当前模拟器画面的 PNG |
-| `POST /api/tap` | 接收 `{"x":0.5,"y":0.5}` 形式的归一化点击坐标 |
+在**本地电脑**另开终端执行以下命令。需要能通过 SSH 登录服务器，且服务器允许本地端口转发。
 
-遇到 `503 Screen not ready` 时先看 `/api/status`；启动或重建期间暂时没有截图是正常的。
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 dev@server.example.com
+```
 
-## 5. 在 Android 设备上安装
+登录成功后这个终端通常没有输出，保持它打开。第一个 `127.0.0.1:8766` 是本地电脑的监听地址，第二个是服务器上的预览地址。使用托管开发环境时，也可以用平台的私有端口转发功能连接服务器的 `127.0.0.1:8766`，按平台给出的地址访问。
 
-连接支持 ADB 的 Android 设备并开启 USB 调试，或使用已启动的模拟器：
+在**本地电脑的浏览器**打开 [http://127.0.0.1:8766/](http://127.0.0.1:8766/)。看到手机框后点击“点击我”，检查对话框中的次数。点击“确定”后再次点击按钮，计数应增加。
+
+预览服务只监听服务器回环地址。网页可以向模拟器发送点击操作，保持这个默认设置即可，无需对公网开放 8766 端口。
+
+### 4.5 停止预览
+
+在本地隧道终端按 `Ctrl+C` 可以断开转发。要停止服务，在运行 `device.py` 的服务器终端按 `Ctrl+C`。服务退出时会停止由它启动的模拟器，保留启动前已在运行的模拟器。
+
+## 5. 下载 APK 和安装到手机
+
+在**本地电脑**运行 `scp`，把调试 APK 下载到当前目录。远程路径相对于 SSH 登录账户的主目录，若使用了其他工作目录，请相应调整。
+
+```bash
+scp dev@server.example.com:workspace/android/hello-world/app/build/outputs/apk/debug/app-debug.apk .
+```
+
+手机通过 USB 连接本地电脑时，在手机上开启 USB 调试并允许该电脑调试。如果本地电脑已安装 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)，可在下载目录执行以下命令。
 
 ```bash
 adb devices
-./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app-debug.apk
 adb shell am start -n com.example.helloworld/.MainActivity
 ```
 
-如果连接了多台设备，在 `adb` 命令中加入 `-s 设备序列号`，例如 `adb -s emulator-5554 install -r ...`。构建得到的是调试 APK；它不代表已完成发布签名或目标手机的兼容性认证。
-
-Android Studio 的安装与运行入口见第 2.4 节；在 IDE 和命令行之间切换时，保持 JDK 17 与 Android SDK 路径一致。
+在连接手机的电脑上运行 ADB。若列出多台设备，给安装和启动命令加上 `-s 设备序列号`，例如 `adb -s 设备序列号 install -r app-debug.apk`。服务器上的 ADB 默认看不到插在本地电脑上的 USB 设备。
 
 ## 6. 日常开发与验证
 
-1. 修改 `MainActivity.kt` 中的 Compose 界面和交互；文案改在 `strings.xml`，主题改在 `ui/theme/`。
-2. 保持 `python3 preview/device.py` 运行，等待自动构建和安装。
-3. 访问 `/api/status` 确认无错误，在浏览器手机框中点击按钮，确认对话框和计数符合预期。
-4. 需要交付 APK 时再执行 `./gradlew assembleDebug`，使用最新的 `app-debug.apk`。
+在服务器上保持 `python3 preview/device.py` 运行，并在本地浏览器保留预览页。界面变化后，按下面的方式验证。
 
-模板自带的单元测试和设备测试位于 `app/src/test/` 与 `app/src/androidTest/`，主要针对模板代码；它们目前不覆盖 `HelloWorldScreen()` 的按钮对话框。修改交互后仍需做上述模拟器检查。
+1. 在服务器上修改 `MainActivity.kt` 中的 Compose 界面、`strings.xml` 中的文案或 `ui/theme/` 下的主题。
+2. 服务监视 `app/src/main/`、`app/build.gradle.kts` 和 `gradle/libs.versions.toml`。保存后它会重新构建、安装并启动 App，点击计数随重启清零。
+3. 确认 `/api/status` 已就绪且没有错误，检查 `/api/frame` 画面，并在本地浏览器中验证对话框和计数。页面自动拉取变化后的截图，无需手动刷新。
+
+如果修改的是预览程序本身，改动 `preview/device.py` 后重启服务，改动 `preview/device.html` 后刷新浏览器页面。
+
+在服务器的项目目录执行 `./gradlew testDebugUnitTest` 可运行 JVM 单元测试。现有 `app/src/test/` 和 `app/src/androidTest/` 中的测试主要覆盖模板代码，首页按钮和对话框仍需通过模拟器或真机验证。
+
+### 预览接口
+
+| 请求 | 用途 |
+| --- | --- |
+| `GET /` | 加载带手机框的 `preview/device.html` |
+| `GET /api/status` | 查看构建、设备和截图状态 |
+| `GET /api/frame` | 获取当前模拟器画面的 PNG |
+| `POST /api/tap` | 接收归一化点击坐标，例如 `{"x":0.5,"y":0.5}`，由 ADB 执行点击 |
 
 ## 7. 常见问题
 
 | 现象 | 检查与处理 |
 | --- | --- |
-| `android: command not found` | 把 `$HOME/.local/bin` 加入 `PATH`，重新打开终端；运行 `command -v android`。 |
-| 找不到 SDK 或 API 36 | 运行 `android info` 检查 SDK 路径；安装 `platforms/android-36` 和 `build-tools/36.0.0`；核对 `ANDROID_HOME` 与 `local.properties`。 |
-| SDK 许可错误 | 执行上文的 `sdkmanager --licenses`，接受所需许可。 |
-| 模拟器报告缺少 `.so` 库 | 安装第 2.1 节列出的系统包；当前无桌面 Ubuntu 环境曾缺少 `libpulse.so.0`、`libdrm.so.2`、`libXi.so.6` 和 `libxkbfile.so.1`。 |
-| KVM 不可用或模拟器开机极慢 | 检查 `/dev/kvm`、`emulator -accel-check`、用户 `kvm` 组，以及宿主机虚拟化设置。 |
-| 预览长时间停在构建或提示失败 | 查看 `GET /api/status`、`/tmp/hello-world-device-build.log` 和 `/tmp/hello-world-emulator.log`；确认 `adb devices` 能看到模拟器。 |
-| 代码改了但画面没变 | 确认改动在服务监视的路径中，等待构建完成；若改的是 `preview/device.py`，重启服务。 |
-| 端口 8766 已占用 | 停止先前的 `preview/device.py` 进程，或用 `python3 preview/device.py --port 其他端口`。 |
-| 华为设备的出境易提示“暂不支持此应用” | 这是先前在目标容器上看到的限制；模拟器构建成功不能证明出境易支持安装。应在目标设备与容器中单独确认兼容要求。 |
-
-项目没有静态图片预览服务；浏览器开发入口只有 `preview/device.py` 的 8766 端口。
+| 新开 SSH 终端后找不到 `android` 或 `adb` | 确认登录的是安装工具的账户，检查第 2.2 节的环境变量。运行 `source ~/.bashrc`，再用 `command -v android` 和 `command -v adb` 检查。 |
+| Gradle 或预览脚本找不到 SDK | 核对 `android info sdk`、`ANDROID_HOME` 和 `local.properties` 中的 `sdk.dir`。脚本读取 `ANDROID_HOME`，未设置时使用 `$HOME/Android/Sdk`。 |
+| 缺少 API 36、镜像或工具 | 用 `android sdk list` 核对第 2.3 和 4.1 节的包名，安装缺少的包并处理许可提示。 |
+| 无窗口模拟器报告缺少 `.so` | 检查第 4.1 节的系统共享库是否装全，并查看 `/tmp/hello-world-emulator.log`。 |
+| 模拟器启动超时或构建失败 | 按第 4.2 节检查 KVM。运行 `adb devices`，查看 `/tmp/hello-world-emulator.log` 和 `/tmp/hello-world-device-build.log`。首次下载依赖耗时较长时，先手动运行 `./gradlew assembleDebug`，成功后重启预览服务。 |
+| 本地浏览器无法访问 | 先在服务器执行第 4.3 节的状态检查，再在本地终端执行同一条 `curl` 命令。如果只有本地失败，检查隧道是否仍连接以及 SSH 是否允许转发。 |
+| 本地 8766 端口被占用 | 将 `-L` 的参数改为 `127.0.0.1:18766:127.0.0.1:8766`，在本地打开 `http://127.0.0.1:18766/`。 |
+| 服务器 8766 端口被占用 | 先检查是否已有预览服务。若被其他程序占用，用 `python3 preview/device.py --port 8767` 启动，并把服务器检查命令的端口和 SSH 转发的目标端口改为 8767。 |
+| 华为手机提示“出境易暂不支持此应用” | 需在目标手机上单独核对容器的安装限制。服务器构建和模拟器验证只能确认 APK 在当前测试环境中的表现。 |
