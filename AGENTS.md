@@ -17,7 +17,8 @@
 ## 浏览器交互预览
 
 - 在服务器的 `hello-world/` 目录执行 `python3 preview/device.py`。从本地电脑通过 SSH 或开发平台转发服务器的 `127.0.0.1:8766` 到本地同一端口，再用本地浏览器打开 `http://127.0.0.1:8766/`。具体命令见 [开发文档](hello-world/README.md)。
-- 交互预览使用 KVM 和 SDK 包 `platform-tools`、`cmdline-tools/latest`、`emulator`、`system-images/android-36/default/x86_64`。服务会在无窗口的 `hello_world_api36` 模拟器中运行真实 APK，并将浏览器点击映射为模拟器点击。
+- 交互预览使用 KVM 和 SDK 包 `platform-tools`、`cmdline-tools/latest`、`emulator`、`system-images/android-36/default/x86_64`。预览依赖安装见开发文档第 4.1 节。服务在无窗口的 `hello_world_api36` 模拟器中运行真实 APK。
+- 网页通过同端口的 `/api/stream` WebSocket 接收画面并发送点击。服务在本机通过认证的 gRPC 接口连接模拟器，无法连接时回退到 ADB。排查延迟时先检查 `/api/status` 的 `transport` 字段。
 - 修改 App 界面时保持预览服务运行。源代码变化会触发重新构建和安装。完成前须确认 `/api/status` 返回 `ready: true` 且没有错误，查看 `/api/frame`，并在模拟器中验证改动后的交互。
 - 浏览器页面位于 `hello-world/preview/device.html`。它会刷新模拟器画面，并显示构建或设备错误。如果 App 离开前台，服务会重新打开它。
 - 默认只让交互服务监听服务器回环地址。添加访问控制后才能将它暴露到网络。

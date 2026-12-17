@@ -2,17 +2,20 @@
 """Run the Hello World app in a headless emulator and control it in a browser."""
 
 import argparse
-import hashlib
+import asyncio
 import json
-import math
 import os
-import signal
 import struct
-import subprocess
-import threading
 import time
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import aclosing, suppress
 from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+try:
+    from emulator_rpc import Emulator
+except ImportError:
+    Emulator = None
 
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -29,31 +32,33 @@ WATCHED = (
     PROJECT / "app" / "build.gradle.kts",
     PROJECT / "gradle" / "libs.versions.toml",
 )
-state = {"status": "正在启动", "error": "", "ready": False, "frame_version": 0,
-         "width": 0, "height": 0, "frame": None, "serial": None}
-state_lock = threading.Lock()
-stop_event = threading.Event()
-emulator_process = None
+PACKAGE = "com.example.helloworld"
+DEVICE_ERRORS = (OSError, RuntimeError, TimeoutError)
 
 
-def update(**changes):
-    with state_lock:
-        previous_status = state["status"]
-        state.update(changes)
-    if "status" in changes and changes["status"] != previous_status:
-        print(changes["status"], flush=True)
+async def run(*args, timeout=30, input_text=None, binary=False, log=None):
+    process = await asyncio.create_subprocess_exec(
+        *args, cwd=PROJECT, stdin=asyncio.subprocess.PIPE if input_text else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE if binary else asyncio.subprocess.STDOUT)
+    try:
+        data, error = await asyncio.wait_for(
+            process.communicate(input_text.encode() if input_text else None), timeout)
+    except (TimeoutError, asyncio.CancelledError):
+        with suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+        raise
+    if log:
+        Path(log).write_bytes(data)
+    if process.returncode:
+        message = (error if binary else data).decode(errors="replace").strip()
+        raise RuntimeError(message[-1600:] or f"{args[0]} 退出码 {process.returncode}")
+    return data if binary else data.decode(errors="replace")
 
 
-def run(command, *, timeout=30, input_text=None):
-    result = subprocess.run(command, input=input_text, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, timeout=timeout, check=False)
-    if result.returncode:
-        raise RuntimeError(f"{' '.join(map(str, command))}: {result.stdout.strip()[-1200:]}")
-    return result.stdout
-
-
-def adb(serial, *args, timeout=30):
-    return run([str(ADB), "-s", serial, *args], timeout=timeout)
+async def adb(serial, *args, **options):
+    return await run(ADB, "-s", serial, *args, **options)
 
 
 def snapshot():
@@ -70,219 +75,289 @@ def snapshot():
     return tuple(sorted(files))
 
 
-def existing_serial():
-    try:
-        devices = run([str(ADB), "devices"], timeout=10)
-    except (RuntimeError, subprocess.TimeoutExpired):
-        return None
+async def existing_serial():
+    devices = await run(ADB, "devices", timeout=10)
     for line in devices.splitlines()[1:]:
         parts = line.split()
         if len(parts) < 2 or parts[1] != "device" or not parts[0].startswith("emulator-"):
             continue
         serial = parts[0]
         try:
-            result = subprocess.run([str(ADB), "-s", serial, "emu", "avd", "name"],
-                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    timeout=5, check=False)
-        except subprocess.TimeoutExpired:
+            name = await adb(serial, "emu", "avd", "name", timeout=5)
+        except DEVICE_ERRORS:
             continue
-        if AVD_NAME in result.stdout.splitlines():
+        if AVD_NAME in name.splitlines():
             return serial
-    return None
 
 
-def ensure_avd():
-    names = run([str(EMULATOR), "-list-avds"])
-    if AVD_NAME in names.splitlines():
-        return
-    update(status="正在创建 Android 虚拟设备")
-    run([str(AVDMANAGER), "create", "avd", "-n", AVD_NAME, "-k", IMAGE_PACKAGE,
-         "-d", "pixel_6"], timeout=90, input_text="no\n")
+async def build_and_launch(serial):
+    await run(PROJECT / "gradlew", "--no-daemon", "assembleDebug",
+              timeout=360, log="/tmp/hello-world-device-build.log")
+    if not APK.is_file():
+        raise RuntimeError("Gradle 已完成，但找不到调试 APK")
+    await adb(serial, "install", "-r", APK, timeout=120)
+    await adb(serial, "shell", "am", "force-stop", PACKAGE)
+    await launch(serial)
 
 
-def start_emulator():
-    global emulator_process
-    serial = existing_serial()
-    if serial:
-        update(status="正在等待 Android 模拟器开机")
-    else:
-        ensure_avd()
-        update(status="正在启动 Android 模拟器")
-        log = open("/tmp/hello-world-emulator.log", "ab", buffering=0)
-        try:
-            emulator_process = subprocess.Popen(
-                [str(EMULATOR), "-avd", AVD_NAME, "-no-window", "-gpu", "swiftshader",
-                 "-memory", "2048", "-cores", "2", "-no-audio", "-no-boot-anim"],
-                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-            )
-        finally:
-            log.close()
-    deadline = time.monotonic() + 240
-    while time.monotonic() < deadline and not stop_event.is_set():
-        if emulator_process and emulator_process.poll() is not None:
-            raise RuntimeError("模拟器提前退出；查看 /tmp/hello-world-emulator.log")
-        serial = serial or existing_serial()
-        if serial:
-            try:
-                if adb(serial, "shell", "getprop", "sys.boot_completed", timeout=8).strip() == "1":
-                    update(serial=serial, status="Android 模拟器已启动")
-                    return serial
-            except (RuntimeError, subprocess.TimeoutExpired):
-                serial = None
-        time.sleep(2)
-    raise RuntimeError("等待模拟器启动超时；查看 /tmp/hello-world-emulator.log")
+async def launch(serial):
+    await adb(serial, "shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
 
 
-def build_and_launch(serial):
-    update(status="正在构建并安装 App", ready=False, error="", frame=None,
-           width=0, height=0, frame_version=time.time_ns())
-    try:
-        result = subprocess.run([str(PROJECT / "gradlew"), "--no-daemon", "assembleDebug"],
-                                cwd=PROJECT, text=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=360, check=False)
-        Path("/tmp/hello-world-device-build.log").write_text(result.stdout)
-        if result.returncode:
-            raise RuntimeError(result.stdout.strip()[-1600:])
-        if not APK.is_file():
-            raise RuntimeError("Gradle 已完成，但找不到调试 APK")
-        adb(serial, "install", "-r", str(APK), timeout=120)
-        adb(serial, "shell", "am", "force-stop", "com.example.helloworld")
-        adb(serial, "shell", "am", "start", "-n", "com.example.helloworld/.MainActivity")
-        update(status="App 已运行", ready=True)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        update(status="构建或安装失败", error=str(exc)[-1600:], ready=False)
-
-
-def manage_device():
-    try:
-        serial = start_emulator()
-        previous = snapshot()
-        build_and_launch(serial)
-        while not stop_event.wait(1):
-            current = snapshot()
-            if current != previous:
-                previous = current
-                time.sleep(0.5)
-                build_and_launch(serial)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        update(status="模拟器启动失败", error=str(exc)[-1600:], ready=False)
-
-
-def app_in_foreground(serial):
-    activities = adb(serial, "shell", "dumpsys", "activity", "activities", timeout=10)
+async def app_in_foreground(serial):
+    activities = await adb(serial, "shell", "dumpsys", "activity", "activities", timeout=10)
     top = next((line for line in activities.splitlines() if "topResumedActivity=" in line), None)
-    return top is None or "com.example.helloworld/" in top
+    return top is None or PACKAGE + "/" in top
 
 
-def capture_screen():
-    last_digest = None
-    next_foreground_check = 0
-    while not stop_event.wait(0.7):
-        with state_lock:
-            serial = state["serial"]
-            ready = state["ready"]
-        if not serial or not ready:
-            last_digest = None
-            next_foreground_check = 0
-            continue
+class Preview:
+    def __init__(self):
+        self.process = None
+        self.serial = None
+        self.rpc = None
+        self.frame = None
+        self.status = dict(status="正在启动", ready=False, error="", width=0, height=0,
+                           frame_version=0, transport=None)
+        self.clients = set()
+        self.tap_lock = asyncio.Lock()
+        self.capture_now = asyncio.Event()
+
+    def update(self, status, frame=None, error=""):
+        if frame is not None and frame == self.frame:
+            return
+        width = height = 0
+        if frame is not None:
+            if not frame.startswith(b"\x89PNG\r\n\x1a\n") or len(frame) < 24:
+                raise RuntimeError("截图数据无效")
+            width, height = struct.unpack(">II", frame[16:24])
+            if not width or not height:
+                raise RuntimeError("截图尺寸无效")
+        mode = ("grpc" if self.rpc else "adb") if frame else None
+        if status != self.status["status"] or mode != self.status["transport"]:
+            print(status, mode or error, flush=True)
+        self.frame = frame
+        self.status.update(status=status, ready=frame is not None, error=error,
+                           width=width, height=height, transport=mode, frame_version=time.time_ns())
+        for changed in self.clients:
+            changed.set()
+
+    async def start_emulator(self):
+        serial = await existing_serial()
+        if not serial and (not self.process or self.process.returncode is not None):
+            if AVD_NAME not in (await run(EMULATOR, "-list-avds")).splitlines():
+                self.update("正在创建 Android 虚拟设备")
+                await run(AVDMANAGER, "create", "avd", "-n", AVD_NAME, "-k", IMAGE_PACKAGE,
+                          "-d", "pixel_6", timeout=90, input_text="no\n")
+            self.update("正在启动 Android 模拟器")
+            with open("/tmp/hello-world-emulator.log", "ab") as log:
+                self.process = await asyncio.create_subprocess_exec(
+                    EMULATOR, "-avd", AVD_NAME, "-no-window", "-gpu", "swiftshader",
+                    "-memory", "2048", "-cores", "2", "-no-audio", "-no-boot-anim",
+                    stdout=log, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+        self.update("正在等待 Android 模拟器开机")
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
+            if not serial and self.process and self.process.returncode is not None:
+                raise RuntimeError("模拟器提前退出，请查看 /tmp/hello-world-emulator.log")
+            serial = serial or await existing_serial()
+            if serial:
+                try:
+                    if (await adb(serial, "shell", "getprop", "sys.boot_completed", timeout=8)).strip() == "1":
+                        return serial
+                except DEVICE_ERRORS:
+                    serial = None
+            await asyncio.sleep(2)
+        raise RuntimeError("等待模拟器启动超时，请查看 /tmp/hello-world-emulator.log")
+
+    async def manage(self):
+        while True:
+            try:
+                self.serial = await self.start_emulator()
+                await self.watch()
+            except DEVICE_ERRORS as exc:
+                self.update("正在重新连接模拟器", error=str(exc) or "设备响应超时")
+                await asyncio.sleep(3)
+
+    async def watch(self):
+        previous = None
+        capture = None
         try:
-            if time.monotonic() >= next_foreground_check:
-                if not app_in_foreground(serial):
-                    update(status="正在重新打开 App", error="", frame=None,
-                           width=0, height=0, frame_version=time.time_ns())
-                    adb(serial, "shell", "am", "start", "-n", "com.example.helloworld/.MainActivity")
-                    last_digest = None
-                    next_foreground_check = time.monotonic() + 1
-                    continue
-                next_foreground_check = time.monotonic() + 3
-            result = subprocess.run([str(ADB), "-s", serial, "exec-out", "screencap", "-p"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    timeout=12, check=False)
-            frame = result.stdout
-            if result.returncode or len(frame) < 24 or not frame.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise RuntimeError(result.stderr.decode(errors="replace")[-400:] or "截图数据无效")
-            digest = hashlib.sha256(frame).digest()
-            if digest != last_digest:
-                width, height = struct.unpack(">II", frame[16:24])
-                if not width or not height:
-                    raise RuntimeError("截图尺寸无效")
-                update(frame=frame, width=width, height=height,
-                       frame_version=time.time_ns(), status="App 已运行", error="")
-                last_digest = digest
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            last_digest = None
-            update(status="屏幕采集失败", error=str(exc)[-400:], frame=None,
-                   frame_version=time.time_ns())
+            while True:
+                current = snapshot()
+                if current != previous:
+                    if previous is not None:
+                        await asyncio.sleep(0.5)
+                        current = snapshot()
+                    previous = current
+                    self.update("正在构建并安装 App")
+                    await cancel(capture)
+                    capture = None
+                    try:
+                        await build_and_launch(self.serial)
+                    except DEVICE_ERRORS as exc:
+                        self.update("构建或安装失败", error=str(exc) or "构建或安装超时")
+                    else:
+                        capture = asyncio.create_task(self.capture())
+                    check_at = time.monotonic() + 3
+                elif time.monotonic() >= check_at:
+                    foreground = await app_in_foreground(self.serial)
+                    if capture and not foreground:
+                        self.update("正在重新打开 App")
+                        await cancel(capture)
+                        await launch(self.serial)
+                        capture = asyncio.create_task(self.capture())
+                    check_at = time.monotonic() + 3
+                await asyncio.sleep(1)
+        finally:
+            await cancel(capture)
 
+    async def capture(self):
+        while True:
+            if Emulator is not None:
+                try:
+                    rpc = Emulator(SDK, AVD_NAME, self.serial)
+                    async with aclosing(rpc.frames()) as frames:
+                        async for frame in frames:
+                            self.rpc = rpc
+                            self.update("App 已运行", frame)
+                except Exception as exc:
+                    # Different SDK versions can lack a schema, token or streaming RPC.
+                    print(f"gRPC 不可用，切换到 ADB ({type(exc).__name__})", flush=True)
+                    if self.rpc:
+                        self.update("正在切换到 ADB")
+                finally:
+                    self.rpc = None
 
-class Handler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=str(PREVIEW_DIR), **kwargs)
+            retry = time.monotonic() + 15
+            while time.monotonic() < retry or Emulator is None:
+                self.capture_now.clear()
+                try:
+                    png = await adb(self.serial, "exec-out", "screencap", "-p",
+                                    binary=True, timeout=12)
+                    self.update("App 已运行", png)
+                except DEVICE_ERRORS as exc:
+                    self.update("屏幕采集失败", error=str(exc) or "屏幕采集超时")
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self.capture_now.wait(), timeout=0.7)
 
-    def do_GET(self):
-        if self.path == "/":
-            self.path = "/device.html"
-        if self.path.startswith("/api/status"):
-            with state_lock:
-                body = json.dumps({key: value for key, value in state.items()
-                                   if key not in ("frame", "serial")}, ensure_ascii=False).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if self.path.startswith("/api/frame"):
-            with state_lock:
-                frame = state["frame"]
-            if frame is None:
-                self.send_error(503, "Screen not ready")
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "image/png")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(frame)))
-            self.end_headers()
-            self.wfile.write(frame)
-            return
-        super().do_GET()
-
-    def do_POST(self):
-        if self.path != "/api/tap" or self.headers.get("Content-Type") != "application/json":
-            self.send_error(404)
-            return
-        origin = self.headers.get("Origin")
-        host = self.headers.get("Host")
-        if origin and origin not in (f"http://{host}", f"https://{host}"):
-            self.send_error(403)
-            return
+    async def tap(self, payload):
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest()
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 128:
-                raise ValueError("Invalid body length")
-            payload = json.loads(self.rfile.read(length))
             x, y = float(payload["x"]), float(payload["y"])
-            if not (math.isfinite(x) and math.isfinite(y) and 0 <= x <= 1 and 0 <= y <= 1):
-                raise ValueError("Coordinates must be between 0 and 1")
-            with state_lock:
-                serial, ready = state["serial"], state["ready"]
-                width, height = state["width"], state["height"]
-            if not serial or not ready or not width or not height:
-                self.send_error(503, "Device not ready")
-                return
-            adb(serial, "shell", "input", "tap", str(round(x * (width - 1))),
-                str(round(y * (height - 1))), timeout=8)
-            self.send_response(204)
-            self.end_headers()
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-            self.send_error(400, "Invalid tap coordinates")
-        except (RuntimeError, subprocess.TimeoutExpired):
-            self.send_error(502, "ADB tap failed")
+        except (KeyError, ValueError, TypeError, OverflowError):
+            raise web.HTTPBadRequest()
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            raise web.HTTPBadRequest()
+        async with self.tap_lock:
+            if not self.frame:
+                raise web.HTTPServiceUnavailable()
+            try:
+                if self.rpc and self.rpc.touch_available:
+                    await self.rpc.tap(x, y)
+                else:
+                    if self.rpc:
+                        width, height = self.rpc.panel.width, self.rpc.panel.height
+                    else:
+                        width, height = self.status["width"], self.status["height"]
+                    await adb(self.serial, "shell", "input", "tap", str(round(x * (width - 1))),
+                              str(round(y * (height - 1))), timeout=8)
+                    self.capture_now.set()
+            except DEVICE_ERRORS as exc:
+                # Never replay an ambiguous press. It may have reached Android already.
+                raise web.HTTPBadGateway(reason="Tap failed") from exc
 
-    def end_headers(self):
-        self.send_header("Cache-Control", "no-store")
-        super().end_headers()
+    async def http_tap(self, request):
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            await self.tap(await request.json())
+        except ValueError:
+            raise web.HTTPBadRequest()
+        return web.Response(status=204)
+
+    async def http_frame(self, request):
+        if not self.frame:
+            raise web.HTTPServiceUnavailable(reason="Screen not ready")
+        return web.Response(body=self.frame, content_type="image/png")
+
+    async def http_status(self, request):
+        return web.json_response(self.status)
+
+    async def stream(self, request):
+        ws = web.WebSocketResponse(heartbeat=15, max_msg_size=256, compress=False)
+        await ws.prepare(request)
+        changed = asyncio.Event()
+        changed.set()
+        self.clients.add(changed)
+        pending = 0
+
+        async def push():
+            nonlocal pending
+            last = None
+            try:
+                while True:
+                    await changed.wait()
+                    changed.clear()
+                    if not self.frame:
+                        last = None
+                        await ws.send_json({"status": self.status["error"] or self.status["status"]})
+                    elif pending < 2 and last != self.status["frame_version"]:
+                        # Keep only the newest frame while the client is busy decoding.
+                        pending += 1
+                        last = self.status["frame_version"]
+                        await ws.send_bytes(self.frame)
+                        await asyncio.sleep(1 / 30)
+            finally:
+                await ws.close()
+
+        writer = asyncio.create_task(push())
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    break
+                if msg.data == "ack":
+                    pending = max(0, pending - 1)
+                    changed.set()
+                    continue
+                try:
+                    await self.tap(json.loads(msg.data))
+                except (ValueError, web.HTTPException):
+                    await ws.send_json({"error": "点击失败，请稍后重试"})
+        finally:
+            self.clients.discard(changed)
+            await cancel(writer)
+        return ws
+
+    async def lifecycle(self, app):
+        manager = asyncio.create_task(self.manage())
+        yield
+        await cancel(manager)
+        if self.process and self.process.returncode is None:
+            self.process.terminate()
+            await self.process.wait()
+
+
+async def cancel(task):
+    if task:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@web.middleware
+async def local_requests(request, handler):
+    origin = request.headers.get("Origin")
+    host = request.headers.get("Host")
+    if origin and origin not in (f"http://{host}", f"https://{host}"):
+        raise web.HTTPForbidden()
+    response = await handler(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def page(request):
+    return web.FileResponse(PREVIEW_DIR / "device.html")
 
 
 def main():
@@ -290,24 +365,18 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-
-    def stop_on_signal(_signum, _frame):
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, stop_on_signal)
-    threading.Thread(target=manage_device, daemon=True).start()
-    threading.Thread(target=capture_screen, daemon=True).start()
-    print(f"浏览器打开 http://{args.host}:{args.port}/", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop_event.set()
-        server.server_close()
-        if emulator_process and emulator_process.poll() is None:
-            emulator_process.terminate()
+    preview = Preview()
+    app = web.Application(client_max_size=256, middlewares=[local_requests])
+    app.add_routes([
+        web.get("/", page),
+        web.get("/device.html", page),
+        web.get("/api/status", preview.http_status),
+        web.get("/api/frame", preview.http_frame),
+        web.post("/api/tap", preview.http_tap),
+        web.get("/api/stream", preview.stream),
+    ])
+    app.cleanup_ctx.append(preview.lifecycle)
+    web.run_app(app, host=args.host, port=args.port, shutdown_timeout=2)
 
 
 if __name__ == "__main__":

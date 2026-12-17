@@ -131,15 +131,23 @@ ls -lh app/build/outputs/apk/debug/app-debug.apk
 
 ```text
 本地电脑                                      Ubuntu Server
-浏览器 → 127.0.0.1:8766 ── SSH 端口转发 ──→ 127.0.0.1:8766 → device.py → ADB → 无窗口模拟器
+浏览器 ←─ WebSocket 经 SSH 端口转发 ─→ device.py ←─ gRPC ─→ 无窗口模拟器
 ```
 
 ### 4.1 服务器安装预览依赖
 
-预览脚本使用 Python 3 标准库。模拟器即使在无窗口模式下也要加载一些系统共享库。安装这些库即可，无需启动显示服务。
+服务器用 `aiohttp` 在同一端口提供网页、WebSocket 和 HTTP 接口。gRPC 负责从模拟器接收画面和发送触摸事件，Pillow 负责压缩画面。首次配置或从旧版预览升级时，在服务器上安装以下依赖。
 
 ```bash
-sudo apt-get install -y python3 libx11-xcb1 libpulse0 libdrm2 libxi6 libxkbfile1
+sudo apt-get install -y python3 python3-aiohttp python3-grpcio python3-protobuf \
+  protobuf-compiler libprotobuf-dev python3-pil libx11-xcb1 libpulse0 libdrm2 libxi6 libxkbfile1
+python3 -c 'import aiohttp, grpc, google.protobuf, PIL'
+protoc --version
+```
+
+如果 SDK 已包含下列三个包，跳过安装步骤。服务会读取 SDK 自带的 `emulator_controller.proto`，用 `protoc` 在内存中加载与当前模拟器匹配的接口。
+
+```bash
 android sdk install cmdline-tools/latest
 android sdk install emulator
 android sdk install system-images/android-36/default/x86_64
@@ -179,7 +187,7 @@ adb devices
 curl -fsS http://127.0.0.1:8766/api/status
 ```
 
-`adb devices` 应列出状态为 `device` 的模拟器。等到 `ready` 为 `true`、`error` 为空且 `width` 和 `height` 大于 0 后，可以在服务器上保存当前画面。
+`adb devices` 应列出状态为 `device` 的模拟器。等到 `ready` 为 `true`、`error` 为空且 `width` 和 `height` 大于 0 后，可以在服务器上保存当前画面。`transport` 为 `grpc` 时，默认 Pixel 6 的 1080 × 2400 画面缩放到 540 × 1200 传输，点击坐标仍按原始屏幕尺寸计算。
 
 ```bash
 curl -fsS http://127.0.0.1:8766/api/frame -o /tmp/hello-world-frame.png
@@ -199,7 +207,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 dev@server.e
 
 在**本地电脑的浏览器**打开 [http://127.0.0.1:8766/](http://127.0.0.1:8766/)。看到手机框后点击“点击我”，检查对话框中的次数。点击“确定”后再次点击按钮，计数应增加。
 
-预览服务只监听服务器回环地址。网页可以向模拟器发送点击操作，保持这个默认设置即可，无需对公网开放 8766 端口。
+预览服务默认只监听服务器回环地址。只需转发 8766 端口。服务从运行中的虚拟设备读取本机 gRPC 端口和认证信息，浏览器不会接触模拟器凭据。通过开发平台代理访问时，代理需支持 WebSocket。
 
 ### 4.5 停止预览
 
@@ -229,9 +237,9 @@ adb shell am start -n com.example.helloworld/.MainActivity
 
 1. 在服务器上修改 `MainActivity.kt` 中的 Compose 界面、`strings.xml` 中的文案或 `ui/theme/` 下的主题。
 2. 服务监视 `app/src/main/`、`app/build.gradle.kts` 和 `gradle/libs.versions.toml`。保存后它会重新构建、安装并启动 App，点击计数随重启清零。
-3. 确认 `/api/status` 已就绪且没有错误，检查 `/api/frame` 画面，并在本地浏览器中验证对话框和计数。页面自动拉取变化后的截图，无需手动刷新。
+3. 确认 `/api/status` 已就绪且没有错误，检查 `/api/frame` 画面，并在本地浏览器中验证对话框和计数。服务会推送变化后的画面，无需手动刷新。网络中断后，页面会自动重连并显示最新画面。
 
-如果修改的是预览程序本身，改动 `preview/device.py` 后重启服务，改动 `preview/device.html` 后刷新浏览器页面。
+如果修改的是预览程序本身，改动 `preview/` 下的 Python 文件后重启服务，改动 `preview/device.html` 后刷新浏览器页面。从旧版升级后也请刷新一次已打开的页面，以启用 WebSocket。
 
 在服务器的项目目录执行 `./gradlew testDebugUnitTest` 可运行 JVM 单元测试。现有 `app/src/test/` 和 `app/src/androidTest/` 中的测试主要覆盖模板代码，首页按钮和对话框仍需通过模拟器或真机验证。
 
@@ -242,7 +250,8 @@ adb shell am start -n com.example.helloworld/.MainActivity
 | `GET /` | 加载带手机框的 `preview/device.html` |
 | `GET /api/status` | 查看构建、设备和截图状态 |
 | `GET /api/frame` | 获取当前模拟器画面的 PNG |
-| `POST /api/tap` | 接收归一化点击坐标，例如 `{"x":0.5,"y":0.5}`，由 ADB 执行点击 |
+| `POST /api/tap` | 接收归一化点击坐标，例如 `{"x":0.5,"y":0.5}`，成功时返回 HTTP 204 |
+| `WebSocket /api/stream` | 服务端推送 PNG 二进制帧和 JSON 状态。浏览器处理一帧后回复文本 `ack`，点击时发送与 `/api/tap` 相同的 JSON。每个连接最多有两帧等待确认，跟不上时跳过中间帧 |
 
 ## 7. 常见问题
 
@@ -252,6 +261,8 @@ adb shell am start -n com.example.helloworld/.MainActivity
 | Gradle 或预览脚本找不到 SDK | 核对 `android info sdk`、`ANDROID_HOME` 和 `local.properties` 中的 `sdk.dir`。脚本读取 `ANDROID_HOME`，未设置时使用 `$HOME/Android/Sdk`。 |
 | 缺少 API 36、镜像或工具 | 用 `android sdk list` 核对第 2.3 和 4.1 节的包名，安装缺少的包并处理许可提示。 |
 | 无窗口模拟器报告缺少 `.so` | 检查第 4.1 节的系统共享库是否装全，并查看 `/tmp/hello-world-emulator.log`。 |
+| 画面响应慢，`transport` 为 `adb` | gRPC 暂不可用时服务会通过 ADB 截图和点击。检查第 4.1 节的依赖、SDK 路径和账户是否与模拟器一致。安装缺失的 Python 包后重启服务。 |
+| 状态正常但浏览器一直显示正在重连 | 检查浏览器是否能连接 `/api/stream`，以及反向代理能否转发 WebSocket。可用第 4.4 节的 SSH 隧道直接验证。 |
 | 模拟器启动超时或构建失败 | 按第 4.2 节检查 KVM。运行 `adb devices`，查看 `/tmp/hello-world-emulator.log` 和 `/tmp/hello-world-device-build.log`。首次下载依赖耗时较长时，先手动运行 `./gradlew assembleDebug`，成功后重启预览服务。 |
 | 本地浏览器无法访问 | 先在服务器执行第 4.3 节的状态检查，再在本地终端执行同一条 `curl` 命令。如果只有本地失败，检查隧道是否仍连接以及 SSH 是否允许转发。 |
 | 本地 8766 端口被占用 | 将 `-L` 的参数改为 `127.0.0.1:18766:127.0.0.1:8766`，在本地打开 `http://127.0.0.1:18766/`。 |
