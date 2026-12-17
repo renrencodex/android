@@ -1,13 +1,16 @@
 """Run from preview with python3 -m unittest discover -s tests."""
 
 import asyncio
+import io
 import struct
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import web
+from PIL import Image
 
 import device
+from frames import Picture
 import scrcpy
 
 
@@ -77,9 +80,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         await p.receive(viewer, "timeout")
         self.assertTrue(p.switch.is_set())
         p.update("切换到 PNG")
-        p.update("App 已运行", b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 540, 1200))
+        p.update("App 已运行", Picture((1, 1), b"rgb"))
         self.assertEqual(viewer.queue.get_nowait()["epoch"], 1)
-        self.assertEqual(viewer.queue.get_nowait(), p.frame)
+        self.assertIs(viewer.queued_image, p.frame)
         await p.receive(viewer, "ack:0")
         self.assertEqual(viewer.pending, 1)
         with patch.object(p, "tap") as tap:
@@ -133,12 +136,12 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fallback(self):
         p = device.Preview("scrcpy")
-        p.capture_png = AsyncMock()
+        p.capture_images = AsyncMock()
         with patch.object(scrcpy.Scrcpy, "start", side_effect=TimeoutError), \
              patch.object(scrcpy.Scrcpy, "close") as close:
             await p.produce(True)
             close.assert_awaited_once()
-        p.capture_png.assert_awaited_once()
+        p.capture_images.assert_awaited_once()
         self.assertIn("超时", p.status["fallback_reason"])
         self.assertIsNone(p.video)
 
@@ -147,20 +150,33 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         p.serial = "emulator-5554"
         viewer = device.Viewer("客户端使用 PNG 接口")
         p.clients.add(viewer)
-        header = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 1080, 2400)
-        with patch.object(device, "Emulator", None), patch.object(device, "adb", return_value=header) as adb:
+        buffer = io.BytesIO()
+        Image.new("RGB", (1080, 2400), "white").save(buffer, "PNG")
+        ws = AsyncMock()
+        messages = asyncio.Queue()
+        ws.send_bytes.side_effect = messages.put_nowait
+        with patch.object(device, "Emulator", None), patch.object(device, "adb", return_value=buffer.getvalue()) as adb:
+            writer = asyncio.create_task(viewer.write(ws))
             task = asyncio.create_task(p.capture())
             try:
-                self.assertEqual(await asyncio.wait_for(viewer.queue.get(), 2), header)
+                png = await asyncio.wait_for(messages.get(), 3)
+                with Image.open(io.BytesIO(png)) as im:
+                    self.assertEqual((im.format, im.size), ("PNG", (360, 800)))
                 self.assertEqual(p.status["transport"], "adb")
                 self.assertIn("gRPC", p.status["fallback_reason"])
                 await p.receive(viewer, '{"x":0.5,"y":0.5}')
                 adb.assert_awaited_with(p.serial, "shell", "input", "tap", "540", "1200", timeout=8)
+                await device.cancel(task)
+                p.update("App 已运行", Picture((1, 1), b"abc"))
+                await asyncio.wait_for(messages.get(), 1)
                 for i in range(3):
-                    p.update("App 已运行", header + bytes([i]))
+                    p.update("App 已运行", Picture((1, 1), bytes([i]) * 3))
                 self.assertEqual(viewer.pending, 2)
-                self.assertEqual(viewer.queue.get_nowait(), header + b"\x00")
                 await p.receive(viewer, "ack")
-                self.assertEqual(viewer.queue.get_nowait(), header + b"\x02")
+                final = await asyncio.wait_for(messages.get(), 1)
+                with Image.open(io.BytesIO(final)) as im:
+                    self.assertEqual(im.getpixel((0, 0)), (2, 2, 2))
+                self.assertTrue(messages.empty())
             finally:
                 await device.cancel(task)
+                await device.cancel(writer)

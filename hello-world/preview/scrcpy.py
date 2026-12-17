@@ -10,6 +10,8 @@ import urllib.request
 from contextlib import suppress
 from pathlib import Path
 
+from frames import MAX_FPS, PROFILES
+
 
 VERSION = "3.3.4"
 SHA256 = "8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e"
@@ -118,7 +120,8 @@ def touch_packet(action, x, y, width, height):
 
 
 class Scrcpy:
-    def __init__(self, adb_path, serial, adb):
+    def __init__(self, adb_path, serial, adb, quality=PROFILES["balanced"]):
+        self.quality = quality
         self.adb_path, self.serial, self.adb = adb_path, serial, adb
         self.scid = f"{secrets.randbits(31):08x}"
         self.jar = f"/data/local/tmp/hello-preview-{self.scid}.jar"
@@ -138,7 +141,10 @@ class Scrcpy:
             self.adb_path, "-s", self.serial, "shell", "-tt", f"CLASSPATH={self.jar}",
             "app_process", "/", "com.genymobile.scrcpy.Server", VERSION,
             f"scid={self.scid}", "tunnel_forward=true", "send_device_meta=false",
-            "video_codec=h264", "max_size=1200", "max_fps=30", "video_bit_rate=2000000",
+            "video_codec=h264", f"max_size={self.quality.max_size}", f"max_fps={MAX_FPS}",
+            f"video_bit_rate={self.quality.video_bit_rate}",
+            # The emulator raises low VBR targets. Use CBR and don't repeat idle frames.
+            "video_codec_options=repeat-previous-frame-after:long=0,bitrate-mode=2",
             "audio=false", "clipboard_autosync=false", "cleanup=false", "log_level=warn",
             stdin=asyncio.subprocess.DEVNULL)
         # ADB accepts connections even before the Android socket is listening.

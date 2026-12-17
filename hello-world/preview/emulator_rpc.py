@@ -1,7 +1,6 @@
 """Local, authenticated Android Emulator display and touch RPCs."""
 
 import asyncio
-import io
 import os
 import subprocess
 from functools import cache
@@ -9,7 +8,8 @@ from pathlib import Path
 
 import grpc
 from google.protobuf import descriptor_pb2, message_factory
-from PIL import Image
+
+from frames import Picture
 
 
 SERVICE = "/android.emulation.control.EmulatorController/"
@@ -49,20 +49,12 @@ def endpoint(avd, serial):
     raise RuntimeError("未找到该模拟器的本地 gRPC 连接信息")
 
 
-def png(size, pixels):
-    # Let the emulator render the next frame while the host compresses this one.
-    image = Image.frombytes("RGB", size, pixels)
-    buffer = io.BytesIO()
-    image.save(buffer, "PNG", compress_level=2)
-    return buffer.getvalue()
-
-
 class Emulator:
     def __init__(self, sdk, avd, serial):
         self.sdk, self.avd, self.serial = sdk, avd, serial
         self.touch_available = True
 
-    async def frames(self):
+    async def frames(self, max_size):
         types = await asyncio.to_thread(protocol, self.sdk)
         port, token = endpoint(self.avd, self.serial)
         self.metadata = (("authorization", "Bearer " + token),)
@@ -79,7 +71,7 @@ class Emulator:
             self.send = channel.unary_unary(SERVICE + "sendTouch")
             self.touch_event = types["TouchEvent"]
             image_format = types["ImageFormat"]
-            request = image_format(width=540, height=1200,
+            request = image_format(width=max_size, height=max_size,
                                    format=image_format.RGB888).SerializeToString()
             decode = types["Image"].FromString
             subscribe = channel.unary_stream(SERVICE + "streamScreenshot", response_deserializer=decode)
@@ -87,17 +79,16 @@ class Emulator:
             stream = subscribe(request, metadata=self.metadata)
             # A static screen may not trigger the first stream event for seconds.
             frame = await current(request, metadata=self.metadata, timeout=3)
-            previous = None
             timestamp = 0
             while frame is not grpc.aio.EOF:
                 pixels = frame.image
-                if pixels and frame.timestampUs >= timestamp and pixels != previous:
-                    previous = pixels
+                if pixels and frame.timestampUs >= timestamp:
                     timestamp = frame.timestampUs
                     size = frame.format.width, frame.format.height
-                    yield await asyncio.to_thread(png, size, pixels)
+                    if len(pixels) != size[0] * size[1] * 3:
+                        raise RuntimeError("模拟器 RGB 截图尺寸无效")
+                    yield Picture(size, pixels)
                 frame = await stream.read()
-            raise RuntimeError("模拟器已停止推送画面")
 
     async def tap(self, x, y):
         # Input uses native panel pixels, not the scaled screenshot dimensions.

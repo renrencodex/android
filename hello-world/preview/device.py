@@ -5,13 +5,13 @@ import argparse
 import asyncio
 import json
 import os
-import struct
 import time
 from contextlib import aclosing, suppress
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
+from frames import INTERVAL, MAX_FPS, PROFILES, WEBP, Picture, latest_frames
 from scrcpy import ACTIONS, Scrcpy
 
 try:
@@ -134,12 +134,15 @@ def coordinates(payload):
 class Viewer:
     """Bound unacknowledged frames independently for each browser."""
 
-    def __init__(self, png_reason=""):
-        self.png_reason = png_reason
+    def __init__(self, image_reason="", *, codec="png", quality=PROFILES["balanced"]):
+        self.image_codec = codec
+        self.quality = quality
+        self.queued_image = None
+        self.image_reason = image_reason
         self.queue = asyncio.Queue()
         self.epoch = 0
         self.pending = 0
-        self.last_png = None
+        self.last_image = None
         self.wait_key = True
         self.codec = None
 
@@ -150,14 +153,17 @@ class Viewer:
         while not self.queue.empty():
             self.queue.get_nowait()
         self.wait_key = True
-        self.codec = self.last_png = None
+        self.codec = self.last_image = self.queued_image = None
         self.queue.put_nowait({"status": text, "epoch": self.epoch})
 
-    def png(self, frame):
-        if self.pending < 2 and self.last_png is not frame:
-            self.last_png = frame
+    def image(self, frame):
+        # Queue only a notification. While waiting to encode, replace stale pixels.
+        if self.queued_image is not None:
+            self.queued_image = frame
+        elif self.pending < 2 and self.last_image is not frame:
             self.pending += 1
-            self.queue.put_nowait(frame)
+            self.queued_image = frame
+            self.queue.put_nowait(None)
 
     def video(self, stream, key, packet):
         if self.pending >= 6:
@@ -175,9 +181,25 @@ class Viewer:
         self.queue.put_nowait(packet)
 
     async def write(self, ws):
+        loop = asyncio.get_running_loop()
+        next_encode = next_send = 0
         try:
             while True:
                 data = await self.queue.get()
+                if data is None:
+                    epoch = self.epoch
+                    if next_encode > loop.time():
+                        await asyncio.sleep(next_encode - loop.time())
+                    if epoch != self.epoch:
+                        continue
+                    self.last_image, self.queued_image = self.queued_image, None
+                    next_encode = loop.time() + INTERVAL
+                    data = await self.last_image.encode(self.image_codec, self.quality.webp_quality)
+                    if next_send > loop.time():
+                        await asyncio.sleep(next_send - loop.time())
+                    if epoch != self.epoch:
+                        continue
+                    next_send = loop.time() + INTERVAL
                 if isinstance(data, bytes):
                     await ws.send_bytes(data)
                 else:
@@ -189,7 +211,8 @@ class Viewer:
 
 
 class Preview:
-    def __init__(self, engine="auto"):
+    def __init__(self, engine="auto", quality="balanced"):
+        self.quality = PROFILES[quality]
         self.preferred = DEFAULT_ENGINE if engine == "auto" else engine
         self.video = None
         self.switch = asyncio.Event()
@@ -199,22 +222,18 @@ class Preview:
         self.frame = None
         self.status = dict(status="正在启动", ready=False, error="", width=0, height=0,
                            frame_version=0, transport=None, engine=engine,
-                           preferred=self.preferred, fallback_reason="")
+                           preferred=self.preferred, fallback_reason="", quality=quality,
+                           max_fps=MAX_FPS, video_bit_rate=self.quality.video_bit_rate,
+                           webp_quality=self.quality.webp_quality)
         self.clients = set()
         self.tap_lock = asyncio.Lock()
         self.capture_now = asyncio.Event()
 
     def update(self, status, frame=None, error=""):
-        if frame is not None and frame == self.frame:
-            return
-        width = height = 0
-        if frame is not None:
-            if not frame.startswith(b"\x89PNG\r\n\x1a\n") or len(frame) < 24:
-                raise RuntimeError("截图数据无效")
-            width, height = struct.unpack(">II", frame[16:24])
-            if not width or not height:
-                raise RuntimeError("截图尺寸无效")
         mode = ("grpc" if self.rpc else "adb") if frame else None
+        if frame is not None and mode == self.status["transport"] and frame == self.frame:
+            return
+        width, height = frame.size if frame else (0, 0)
         if status != self.status["status"] or mode != self.status["transport"]:
             print(status, mode or error, flush=True)
         self.frame = frame
@@ -222,7 +241,7 @@ class Preview:
                            width=width, height=height, transport=mode, frame_version=time.time_ns())
         for viewer in self.clients:
             if frame:
-                viewer.png(frame)
+                viewer.image(frame)
             else:
                 viewer.status(error or status)
 
@@ -296,14 +315,14 @@ class Preview:
         finally:
             await cancel(capture)
 
-    def png_reason(self):
-        return next((v.png_reason for v in self.clients if v.png_reason), "")
+    def image_reason(self):
+        return next((v.image_reason for v in self.clients if v.image_reason), "")
 
     async def capture(self):
         # One producer per AVD, including while a legacy PNG client is connected.
         while True:
             self.switch.clear()
-            reason = self.png_reason() if self.preferred == "scrcpy" else ""
+            reason = self.image_reason() if self.preferred == "scrcpy" else ""
             self.status["fallback_reason"] = reason
             task = asyncio.create_task(self.produce(self.preferred == "scrcpy" and not reason))
             try:
@@ -319,12 +338,12 @@ class Preview:
             except (OSError, RuntimeError, EOFError, ValueError) as exc:
                 reason = str(exc) or "scrcpy 视频响应超时"
                 self.status["fallback_reason"] = reason
-                print(f"scrcpy 不可用，切换到 PNG ({reason})", flush=True)
-                self.update("正在切换到 PNG")
-        await self.capture_png()
+                print(f"scrcpy 不可用，切换到图片预览 ({reason})", flush=True)
+                self.update("正在切换到图片预览")
+        await self.capture_images()
 
     async def capture_video(self):
-        stream = Scrcpy(ADB, self.serial, adb)
+        stream = Scrcpy(ADB, self.serial, adb, self.quality)
         try:
             async with asyncio.timeout(5):
                 await stream.start()
@@ -342,7 +361,7 @@ class Preview:
                         viewer.status("正在调整画面尺寸")
                 self.status["frame_version"] = time.time_ns()
                 for viewer in self.clients:
-                    if not viewer.png_reason:
+                    if not viewer.image_reason:
                         viewer.video(stream, key, packet)
                 # Android stops producing packets on a static screen. EOF still signals failure.
                 key, packet = await stream.frame()
@@ -352,17 +371,18 @@ class Preview:
                 self.update("正在断开视频连接")
             await stream.close()
 
-    async def capture_png(self):
+    async def capture_images(self):
         cause = self.status["fallback_reason"]
         while True:
             if Emulator is not None:
                 try:
                     rpc = Emulator(SDK, AVD_NAME, self.serial)
-                    async with aclosing(rpc.frames()) as frames:
+                    async with aclosing(latest_frames(rpc.frames(self.quality.max_size))) as frames:
                         async for frame in frames:
                             self.rpc = rpc
                             self.status["fallback_reason"] = cause
                             self.update("App 已运行", frame)
+                    raise RuntimeError("模拟器已停止推送画面")
                 except Exception as exc:
                     # Different SDK versions can lack a schema, token or streaming RPC.
                     reason = f"gRPC 不可用 ({type(exc).__name__})"
@@ -381,7 +401,8 @@ class Preview:
                 try:
                     png = await adb(self.serial, "exec-out", "screencap", "-p",
                                     binary=True, timeout=12)
-                    self.update("App 已运行", png)
+                    frame = await asyncio.to_thread(Picture.from_adb, png, self.quality.max_size)
+                    self.update("App 已运行", frame)
                 except DEVICE_ERRORS as exc:
                     self.update("屏幕采集失败", error=str(exc) or "屏幕采集超时")
                 with suppress(TimeoutError):
@@ -403,7 +424,7 @@ class Preview:
                     if self.rpc:
                         width, height = self.rpc.panel.width, self.rpc.panel.height
                     else:
-                        width, height = self.status["width"], self.status["height"]
+                        width, height = self.frame.native_size
                     await adb(self.serial, "shell", "input", "tap", str(round(x * (width - 1))),
                               str(round(y * (height - 1))), timeout=8)
                     self.capture_now.set()
@@ -421,23 +442,30 @@ class Preview:
         return web.Response(status=204)
 
     async def http_frame(self, request):
-        frame = self.frame
-        if self.video and self.status["ready"]:
+        if self.frame:
+            frame = await self.frame.encode("png", self.quality.webp_quality)
+        elif self.video and self.status["ready"]:
             # The diagnostic PNG is requested rarely. Do not run a second stream.
             try:
                 frame = await adb(self.serial, "exec-out", "screencap", "-p",
                                   binary=True, timeout=12)
             except DEVICE_ERRORS as exc:
                 raise web.HTTPBadGateway(reason="Screenshot failed") from exc
-        if not frame:
+        else:
             raise web.HTTPServiceUnavailable(reason="Screen not ready")
         return web.Response(body=frame, content_type="image/png")
 
     async def http_status(self, request):
-        return web.json_response(self.status)
+        codec = None
+        if self.status["transport"] == "scrcpy":
+            codec = "h264"
+        elif self.frame:
+            codecs = {client.image_codec for client in self.clients}
+            codec = "+".join(sorted(codecs)) if codecs else ("webp" if WEBP else "png")
+        return web.json_response({**self.status, "codec": codec})
 
     async def receive(self, viewer, data):
-        if data == "reset" and self.video and not viewer.png_reason:
+        if data == "reset" and self.video and not viewer.image_reason:
             viewer.wait_key = True
             self.video.reset_video()
             return
@@ -447,14 +475,14 @@ class Preview:
                 return
             viewer.pending -= 1
             if self.frame:
-                viewer.png(self.frame)
+                viewer.image(self.frame)
             elif self.video and viewer.wait_key and not viewer.pending:
                 self.video.reset_video()
             return
-        if data in CLIENT_FALLBACKS and not viewer.png_reason:
-            if self.preferred == "scrcpy" and not self.png_reason():
+        if data in CLIENT_FALLBACKS and not viewer.image_reason:
+            if self.preferred == "scrcpy" and not self.image_reason():
                 self.switch.set()
-            viewer.png_reason = CLIENT_FALLBACKS[data]
+            viewer.image_reason = CLIENT_FALLBACKS[data]
             return
         payload = json.loads(data)
         if isinstance(payload, dict) and payload.get("epoch", viewer.epoch) != viewer.epoch:
@@ -468,7 +496,7 @@ class Preview:
                 self.video.release(viewer)
             return
         if (not isinstance(action, str) or action not in ACTIONS or not self.video
-                or not self.status["ready"] or viewer.png_reason):
+                or not self.status["ready"] or viewer.image_reason):
             raise web.HTTPBadRequest()
         self.video.touch(viewer, action, *coordinates(payload))
         await self.video.control.drain()
@@ -477,14 +505,16 @@ class Preview:
         ws = web.WebSocketResponse(heartbeat=15, max_msg_size=256, compress=False)
         await ws.prepare(request)
         legacy = request.path == "/api/stream"
-        viewer = Viewer("客户端使用 PNG 接口" if legacy else "")
-        if legacy and self.preferred == "scrcpy" and not self.png_reason():
+        webp = WEBP and not legacy and request.query.get("image") == "webp"
+        viewer = Viewer("客户端使用 PNG 接口" if legacy else "",
+                        codec="webp" if webp else "png", quality=self.quality)
+        if legacy and self.preferred == "scrcpy" and not self.image_reason():
             self.switch.set()
         self.clients.add(viewer)
         writer = asyncio.create_task(viewer.write(ws))
         try:
             if self.frame:
-                viewer.png(self.frame)
+                viewer.image(self.frame)
             elif self.video and not legacy and self.status["ready"]:
                 self.video.reset_video()
             else:
@@ -500,7 +530,7 @@ class Preview:
             self.clients.discard(viewer)
             if self.video:
                 self.video.release(viewer)
-            if viewer.png_reason and self.preferred == "scrcpy" and not self.png_reason():
+            if viewer.image_reason and self.preferred == "scrcpy" and not self.image_reason():
                 self.switch.set()
             await cancel(writer)
         return ws
@@ -548,8 +578,10 @@ def main():
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--engine", choices=("auto", "grpc", "scrcpy"), default="auto",
                         help=f"自动模式优先 {DEFAULT_ENGINE}")
+    parser.add_argument("--quality", choices=PROFILES, default="balanced",
+                        help="预览画质，默认 balanced，所有档位最高 15 FPS")
     args = parser.parse_args()
-    preview = Preview(args.engine)
+    preview = Preview(args.engine, args.quality)
     app = web.Application(client_max_size=256, middlewares=[local_requests])
     app.add_routes([
         web.get("/", page),

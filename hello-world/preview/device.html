@@ -34,6 +34,9 @@
     const toast = document.getElementById("toast");
     const context = screen.getContext("2d", {alpha: false});
     let socket;
+    let useWebP = true;
+    let retryTimer;
+    let paused = document.hidden;
     let epoch;
     let retryDelay = 250;
     let toastTimer;
@@ -115,7 +118,19 @@
     }
     screen.addEventListener("contextmenu", event => event.preventDefault());
     window.addEventListener("blur", () => release());
-    window.addEventListener("pagehide", () => release());
+    function setPaused(hidden) {
+      paused = hidden;
+      clearTimeout(retryTimer);
+      if (hidden) {
+        release();
+        socket?.close();
+      } else {
+        connect();
+      }
+    }
+    document.addEventListener("visibilitychange", () => setPaused(document.hidden));
+    window.addEventListener("pagehide", () => setPaused(true));
+    window.addEventListener("pageshow", () => setPaused(document.hidden));
     screen.addEventListener("click", event => {
       if (!video && socket?.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({epoch, ...position(event)}));
@@ -123,7 +138,9 @@
     });
 
     function connect() {
+      if (paused || socket) return;
       const url = new URL("/api/video", location.href);
+      if (useWebP) url.searchParams.set("image", "webp");
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       const ws = socket = new WebSocket(url);
       epoch = undefined;
@@ -168,7 +185,7 @@
         failed = true;
         release();
         stopVideo();
-        showStatus("正在切换到 PNG…");
+        showStatus("正在切换到图片预览…");
         if (ws.readyState === WebSocket.OPEN) ws.send(reason);
       }
 
@@ -194,6 +211,7 @@
       }
 
       ws.onmessage = async ({data}) => {
+        if (paused || ws !== socket) return;
         retryDelay = 250;
         if (typeof data === "string") {
           const update = JSON.parse(data);
@@ -219,15 +237,18 @@
         const current = ++sequence;
         const ack = epoch === undefined ? "ack" : "ack:" + epoch;
         let bitmap;
-        // PNG starts with 0x89. A video packet starts with its flags and PTS.
-        const png = new Uint8Array(data)[0] === 0x89;
+        // WebP is a RIFF container. H.264 packets begin with the flags and PTS.
+        const header = new DataView(data);
+        const webp = data.byteLength >= 12 && header.getUint32(0) === 0x52494646 &&
+                     header.getUint32(8) === 0x57454250;
+        const image = webp || header.getUint8(0) === 0x89;
         try {
-          if (!png) {
+          if (!image) {
             if (!configuring) return;
             const pending = configuring;
             await pending;
             if (pending !== configuring || !decoder) return;
-            const flags = new DataView(data).getBigUint64(0);
+            const flags = header.getBigUint64(0);
             const key = (flags & (1n << 62n)) !== 0n;
             if (decoder.decodeQueueSize >= 6) {
               if (recovering) return fallback("decode");
@@ -244,14 +265,17 @@
               data: new Uint8Array(data, 8)
             }));
           } else {
-            bitmap = await createImageBitmap(new Blob([data], {type: "image/png"}));
+            bitmap = await createImageBitmap(new Blob([data], {type: webp ? "image/webp" : "image/png"}));
             if (ws !== socket || current <= displayed) return;
             displayed = current;
             draw(bitmap, bitmap.width, bitmap.height);
           }
         } catch {
-          if (!png) fallback("decode");
-          else ws.close();
+          if (!image) fallback("decode");
+          else if (ws === socket && current > displayed) {
+            if (webp) useWebP = false;
+            ws.close();
+          }
         } finally {
           bitmap?.close();
           if (ws.readyState === WebSocket.OPEN) ws.send(ack);
@@ -262,7 +286,8 @@
         release();
         stopVideo();
         showStatus("正在重新连接模拟器…");
-        setTimeout(connect, retryDelay);
+        if (paused) return;
+        retryTimer = setTimeout(connect, retryDelay);
         retryDelay = Math.min(4000, retryDelay * 2);
       };
     }

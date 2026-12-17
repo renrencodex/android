@@ -28,6 +28,7 @@ async function measure(run) {
   const seconds = (performance.now() - time) / 1000, end = sample();
   const bytes = frames.reduce((total, frame) => total + frame, 0);
   const stats = {seconds: +seconds.toFixed(2), frames: frames.length, bytes,
+                 kbps: Math.round(8 * bytes / seconds / 1000),
                  fps: +(frames.length / seconds).toFixed(1)};
   processes.forEach(([name], i) => {
     stats[name] = {cpuPercent: Math.round(100 * (end[i].ticks - start[i].ticks) / hz / seconds),
@@ -55,8 +56,9 @@ try {
     const status = await (await page.request.get(origin + "/api/status")).json();
     assert.equal(status.transport, engine, JSON.stringify(status));
     assert.equal(status.error, "");
+    return status;
   }
-  await check();
+  const {quality, codec, width, height, max_fps} = await check();
   await page.evaluate(() => {
     const screen = document.getElementById("screen");
     const sample = document.createElement("canvas");
@@ -120,7 +122,8 @@ try {
   });
   await check();
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({engine, clicks: clicks.length, firstMs: distribution(clicks.map(c => c.first)),
+  console.log(JSON.stringify({engine, quality, codec, width, height, max_fps,
+                              clicks: clicks.length, firstMs: distribution(clicks.map(c => c.first)),
                               dialogMs: distribution(clicks.map(c => c.dialog)), idle, active}, null, 2));
 } finally {
   await browser.close();

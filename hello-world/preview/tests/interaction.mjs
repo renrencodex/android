@@ -29,7 +29,7 @@ try {
   async function dialog(visible) {
     await page.waitForFunction(visible => {
       const canvas = document.querySelector("#screen");
-      const value = canvas.getContext("2d").getImageData(30, 420, 1, 1).data[0];
+      const value = canvas.getContext("2d").getImageData(.065 * canvas.width, .35 * canvas.height, 1, 1).data[0];
       return visible ? value < 160 : value > 195;
     }, visible, {timeout: 6000});
     await page.waitForTimeout(300);

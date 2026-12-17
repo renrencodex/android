@@ -40,6 +40,7 @@ hello-world/
     ├── device.py                                                 # 无界面模拟器与 HTTP 服务
     ├── device.html                                               # 带手机框的交互页面
     ├── emulator_rpc.py                                           # 模拟器 gRPC 画面与点击
+    ├── frames.py                                                 # 画质档位、图片限帧与编码
     ├── scrcpy.py                                                 # scrcpy-server 安装、视频与触摸
     └── tests/                                                    # 协议测试与浏览器实测
 ```
@@ -144,7 +145,7 @@ ls -lh app/build/outputs/apk/debug/app-debug.apk
 ```bash
 sudo apt-get install -y python3 python3-aiohttp python3-grpcio python3-protobuf \
   protobuf-compiler libprotobuf-dev python3-pil libx11-xcb1 libpulse0 libdrm2 libxi6 libxkbfile1
-python3 -c 'import aiohttp, grpc, google.protobuf, PIL'
+python3 -c 'import aiohttp, grpc, google.protobuf; from PIL import features; print("WebP", features.check("webp"))'
 protoc --version
 ```
 
@@ -197,12 +198,22 @@ python3 preview/device.py
 | 命令 | 行为 |
 | --- | --- |
 | `python3 preview/device.py --engine auto` | 与省略参数相同。依据本机实测，当前默认优先 gRPC |
-| `python3 preview/device.py --engine grpc` | 使用经过认证的模拟器 gRPC 画面和点击接口，浏览器接收 PNG |
+| `python3 preview/device.py --engine grpc` | 使用经过认证的模拟器 gRPC 画面和点击接口，浏览器优先接收 WebP |
 | `python3 preview/device.py --engine scrcpy` | 通过 ADB 在目标模拟器运行 scrcpy-server，转发 H.264 视频并注入单指触摸。需要完成第 4.1 节的可选安装 |
 
-scrcpy 使用模拟器的编码器，视频长边上限 1200 像素、最高 30 FPS、目标码率 2 Mbps，关闭音频和剪贴板同步。Python 直接转发编码数据。浏览器用 [WebCodecs](https://developer.mozilla.org/en-US/docs/Web/API/VideoDecoder) 解码，需使用支持 H.264 的浏览器，通过本机回环地址或 HTTPS 访问。控制事件按视频实际尺寸换算。浏览器里按住鼠标左键或用手指拖动即可滑动。
+**选择预览画质**时，给启动命令加上 `--quality`。例如，低带宽连接可以使用 `python3 preview/device.py --quality low`，需要滑动时用 `python3 preview/device.py --engine scrcpy --quality low`。所有档位最高 **15 FPS**，静止时无需持续发送相同画面。切换档位只需重启预览服务。
 
-scrcpy 启动失败、首帧超时（5 秒）、视频流中断或浏览器无法解码时，服务切换到 gRPC。gRPC 也不可用时改用 ADB 截图和点击。PNG 模式仅支持点击。所有标签页共享一套采集任务，旧版页面或需要 PNG 的浏览器连接时会一起切到 PNG。关闭这些连接后会重新尝试 scrcpy。
+| `--quality` | 长边上限 | Pixel 6 竖屏图片 | WebP 质量 | H.264 目标码率 |
+| --- | ---: | ---: | ---: | ---: |
+| `low` 省流 | 640 px | 288 × 640 | 70 | 300 kbps |
+| `balanced` 默认 | 800 px | 360 × 800 | 78 | 500 kbps |
+| `high` 高清 | 1200 px | 540 × 1200 | 85 | 1000 kbps |
+
+Pixel 6 模拟器仍使用 1080 × 2400 的屏幕和原有显示密度。画质档位只改变传输画面，网页手机框和 App 布局保持不变。gRPC 直接请求缩小的截图，ADB 在服务器上等比例缩小原始截图，两者都按设备坐标点击。服务合并连续变化的图片，保留最后一帧，跳过重复画面。同格式的浏览器共享编码结果。Pillow 缺少 WebP 支持或浏览器无法解码 WebP 时使用 PNG。
+
+scrcpy 使用模拟器的 H.264 编码器，关闭音频、剪贴板同步和静止画面的重复发送。Python 直接转发视频。码率为编码器目标值，实际流量随画面和帧率变化。视频短边可能因编码器对齐略有调整，如本机高清档为 544 × 1200。控制事件按视频实际尺寸换算，独立于画面限帧。浏览器用 [WebCodecs](https://developer.mozilla.org/en-US/docs/Web/API/VideoDecoder) 解码，需使用支持 H.264 的浏览器，通过本机回环地址或 HTTPS 访问。按住鼠标左键或用手指拖动即可滑动。
+
+scrcpy 启动失败、首帧超时（5 秒）、视频流中断或浏览器无法解码时，服务切换到 gRPC。gRPC 也不可用时改用 ADB 截图和点击。图片模式仅支持点击。所有标签页共享一套采集任务，旧版 `/api/stream` 连接或浏览器请求视频回退时会一起切到图片模式。关闭触发回退的连接后会重新尝试 scrcpy。
 
 另开一个**服务器终端**检查状态。服务已在运行时可以直接从这里开始。
 
@@ -211,7 +222,11 @@ adb devices
 curl -fsS http://127.0.0.1:8766/api/status
 ```
 
-`adb devices` 应列出状态为 `device` 的模拟器。等到 `ready` 为 `true`、`error` 为空且 `width` 和 `height` 大于 0 后，可以在服务器上保存当前画面。`engine` 是启动参数，`preferred` 是首选引擎，`transport` 是实际传输方式，`fallback_reason` 是回退原因。默认 Pixel 6 屏幕为 1080 × 2400，gRPC 传输 540 × 1200 的 PNG，本机 scrcpy 编码尺寸为 544 × 1200。
+`adb devices` 应列出状态为 `device` 的模拟器。等到 `ready` 为 `true`、`error` 为空且 `width` 和 `height` 大于 0 后，可以在服务器上保存当前画面。
+
+- `engine` 是启动参数，`preferred` 是首选引擎，`transport` 是实际采集方式，`fallback_reason` 是回退原因。
+- `quality`、`max_fps`、`webp_quality`、`video_bit_rate` 分别是画质档位、帧率上限、WebP 质量、视频目标码率（bit/s）。`width` 和 `height` 是传输画面尺寸。
+- `codec` 表示当前格式。视频为 `h264`，图片可以是 `webp`、`png` 或多客户端同时使用的 `png+webp`。图片模式下没有客户端时显示服务端首选格式。
 
 ```bash
 curl -fsS http://127.0.0.1:8766/api/frame -o /tmp/hello-world-frame.png
@@ -230,6 +245,8 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8766:127.0.0.1:8766 dev@server.e
 登录成功后这个终端通常没有输出，保持它打开。第一个 `127.0.0.1:8766` 是本地电脑的监听地址，第二个是服务器上的预览地址。使用托管开发环境时，也可以用平台的私有端口转发功能连接服务器的 `127.0.0.1:8766`，按平台给出的地址访问。
 
 在**本地电脑的浏览器**打开 [http://127.0.0.1:8766/](http://127.0.0.1:8766/)。看到手机框后点击“点击我”，检查对话框中的次数。点击“确定”后再次点击按钮，计数应增加。
+
+切到其他标签页或最小化浏览器时，预览页会释放触摸并断开 WebSocket。服务仍在运行，回到前台时自动重连并显示最新画面。升级预览程序后，请刷新每个旧标签页一次，启用 WebP 和后台暂停。
 
 预览服务默认只监听服务器回环地址。只需转发 8766 端口。服务从运行中的虚拟设备读取本机 gRPC 端口和认证信息，浏览器不会接触模拟器凭据。通过开发平台代理访问时，代理需支持 WebSocket。
 
@@ -275,30 +292,36 @@ adb shell am start -n com.example.helloworld/.MainActivity
 | `GET /api/status` | 查看构建、设备和截图状态 |
 | `GET /api/frame` | 获取当前画面的 PNG。scrcpy 模式按需通过 ADB 取原始分辨率截图，不持续采集第二路画面 |
 | `POST /api/tap` | 接收归一化点击坐标，例如 `{"x":0.5,"y":0.5}`，成功时返回 HTTP 204 |
-| `WebSocket /api/video` | 接收 H.264 或回退后的 PNG。新版页面按下文的 `epoch` 确认数据包。scrcpy 模式发送如 `{"epoch":1,"action":"down","x":0.5,"y":0.5}` 的单指事件，支持 `down`、`move`、`up`、`cancel` |
+| `WebSocket /api/video?image=webp` | 新版页面接收 H.264 视频或 WebP 图片，兼容 PNG。按下文的 `epoch` 确认数据包。scrcpy 模式发送如 `{"epoch":1,"action":"down","x":0.5,"y":0.5}` 的单指事件，支持 `down`、`move`、`up`、`cancel` |
+| `WebSocket /api/video` | 保留原有 H.264 和 PNG 协议。WebP 解码失败时浏览器自动改用此地址重连 |
 | `WebSocket /api/stream` | 服务端推送 PNG 二进制帧和 JSON 状态。浏览器处理一帧后回复文本 `ack`，点击时发送与 `/api/tap` 相同的 JSON。每个连接最多有两帧等待确认，跟不上时跳过中间帧 |
 
 视频开始时服务发送含 `codec`、`width`、`height` 的 JSON。视频包前 8 字节为大端整数，位 62 标识关键帧，低 62 位为微秒时间戳。其后是 Annex B 编码数据，关键帧包含 SPS 和 PPS。每个连接最多有 6 个视频包等待确认，积压时从新关键帧恢复。静止画面可能长时间没有新包。浏览器可发送 `reset` 请求关键帧，发送 `unsupported`、`timeout` 或 `decode` 请求回退。
 
 状态和视频配置消息带有当前连接的画面序号 `epoch`。例如收到 `epoch` 为 1 的配置后，浏览器对这一批数据包回复 `ack:1`，发送操作时也带上相同序号。尚未收到序号时可回复 `ack`。重建、切换引擎和视频尺寸变化时，服务清空待发队列并更新序号，忽略带旧序号的确认和操作。横竖屏切换时，服务从 H.264 的 SPS 重新读取画面尺寸并取消之前的触摸。
 
-浏览器检测到解码积压时先请求一次关键帧。如果还没显示新画面就再次积压，则切换到 PNG。等待画面的 5 秒期限不会因为重置解码器而延长。
+浏览器检测到解码积压时先请求一次关键帧。如果还没显示新画面就再次积压，则切换到图片预览。等待画面的 5 秒期限不会因为重置解码器而延长。
 
 ### 预览性能和回归测试
 
-本机 Ubuntu Server 上使用同一个 API 36 模拟器、同一份调试 APK 和无头 Chromium 158，经回环地址测试。每种引擎先预热，然后打开和关闭对话框 20 轮。两组均完成 40 次点击。实际远程访问还会受网络和本地浏览器影响。
+在同一台 Ubuntu Server、同一个 API 36 模拟器和同一份调试 APK 上，用无头 Chromium 158 经回环地址对比旧版 `54c90dd` 与新版 `balanced`。每组预热后静置 5 秒，再打开和关闭对话框 20 轮，共 40 次点击。统计浏览器收到的 WebSocket 二进制数据，1 MB 按 1,000,000 字节计，不含协议头、控制消息和 SSH 开销。
 
-| 指标 | gRPC | scrcpy |
-| --- | ---: | ---: |
-| 首次画面变化 P50 / P95 | 254 / 322 ms | 278 / 448 ms |
-| 对话框背景变化 P50 / P95 | 386 / 468 ms | 596 / 991 ms |
-| 交互阶段耗时 | 25.74 s | 34.89 s |
-| 视频或 PNG 二进制传输量 | 17.15 MB | 3.45 MB |
-| 交互期间平均接收帧率（含点击间隔） | 22.8 FPS | 23.7 FPS |
-| Python / 模拟器平均 CPU 占用（单核为 100%） | 34% / 439% | 1% / 467% |
-| 交互结束时 Python / 模拟器常驻内存 | 88 / 3407 MiB | 83 / 3409 MiB |
+| 指标 | 旧版 gRPC | 新版 gRPC | 旧版 scrcpy | 新版 scrcpy |
+| --- | ---: | ---: | ---: | ---: |
+| 格式和尺寸 | PNG 540 × 1200 | WebP 360 × 800 | H.264 544 × 1200 | H.264 360 × 800 |
+| 交互传输量 | 17.61 MB | **1.08 MB** | 3.48 MB | **0.42 MB** |
+| 交互平均带宽 | 5467 kbps | 336 kbps | 825 kbps | 128 kbps |
+| 交互平均帧率（含点击间隔） | 22.8 FPS | 11.2 FPS | 23.8 FPS | 14.1 FPS |
+| 5 秒静置传输量 | 28,083 B | 7,724 B | 1,852 B | 0 B |
+| 首次画面变化 P50 / P95 | 252 / 307 ms | 266 / 299 ms | 256 / 473 ms | 216 / 300 ms |
+| 对话框背景变化 P50 / P95 | 385 / 474 ms | 406 / 543 ms | 554 / 905 ms | 388 / 621 ms |
+| 交互阶段耗时 | 25.76 s | 25.70 s | 33.78 s | 26.38 s |
+| Python / 模拟器平均 CPU 占用（单核为 100%） | 36% / 445% | 20% / 487% | 1% / 471% | 1% / 547% |
+| 交互结束时 Python / 模拟器常驻内存 | 78 / 3383 MiB | 72 / 3437 MiB | 54 / 3436 MiB | 54 / 3460 MiB |
 
-scrcpy 在这组测试中减少了约 80% 的传输量。首次响应中位数未达到降低 20% 的目标，P95 和对话框切换也更慢，因此 `auto` 保留 gRPC。脚本按浏览器点击到按钮区域像素变化、背景亮度越过阈值的时间统计，接收帧率包含重复帧。
+本次测试中，gRPC 和 scrcpy 交互传输量分别减少 **93.9%** 和 **87.9%**。两组的模拟器平均 CPU 占用均有上升。gRPC 首次画面变化中位数增加 14 ms，对话框切换 P95 增加 69 ms。scrcpy 首次响应更快，对话框切换 P95 仍高于新版 gRPC，因此 `auto` 继续使用 gRPC。
+
+首次响应从浏览器点击算到按钮区域像素变化，对话框切换则算到背景亮度越过阈值。静置时系统时钟等界面变化也会触发更新。以上数据来自一次本机对照测试，实际速度和流量随 App 内容、浏览器及网络变化。
 
 **复测步骤**在 `hello-world/` 下执行。常规开发无需安装测试用的 Node.js 和浏览器。以下浏览器测试使用 Node.js 24、npm 和项目锁定的无头 Chromium，只在此项目的本地预览服务运行。
 
@@ -315,13 +338,17 @@ export ANDROID_SERIAL=emulator-5554  # 换成实际的 hello_world_api36 模拟�
 ```bash
 # 启动 gRPC 后
 node preview/tests/benchmark.mjs grpc
+node preview/tests/bandwidth.mjs
 
 # 切换为 scrcpy 后
 node preview/tests/benchmark.mjs scrcpy
+node preview/tests/bandwidth.mjs
 node preview/tests/interaction.mjs
 ```
 
-如需同时统计 CPU 和常驻内存，使用 `ps -eo pid,args` 确认进程号，在每次运行基准测试前设置环境变量 `PREVIEW_PID` 和 `EMULATOR_PID`，分别指向本次运行的 Python 服务和 QEMU。交互测试检查拖动、取消、断线释放和横竖屏点击，临时锁定模拟器方向后恢复原设置。测试还会模拟浏览器不支持解码、能力检测无响应、解码失败、超时以及短暂和持续积压。
+如需同时统计 CPU 和常驻内存，使用 `ps -eo pid,args` 确认进程号，在每次运行基准测试前设置环境变量 `PREVIEW_PID` 和 `EMULATOR_PID`，分别指向本次运行的 Python 服务和 QEMU。
+
+`bandwidth.mjs` 检查传输尺寸、编码、模拟标签页隐藏后的断开与恢复，以及 WebP 解码失败时的 PNG 回退。可切换 `--quality low` 和 `--quality high` 重复验证。`interaction.mjs` 检查拖动、取消、断线释放和横竖屏点击，临时锁定模拟器方向后恢复原设置。测试还会模拟浏览器不支持解码、能力检测无响应、解码失败、超时以及短暂和持续积压。
 
 ## 7. 常见问题
 
@@ -332,6 +359,7 @@ node preview/tests/interaction.mjs
 | 缺少 API 36、镜像或工具 | 用 `android sdk list` 核对第 2.3 和 4.1 节的包名，安装缺少的包并处理许可提示。 |
 | 无窗口模拟器报告缺少 `.so` | 检查第 4.1 节的系统共享库是否装全，并查看 `/tmp/hello-world-emulator.log`。 |
 | 画面响应慢，`transport` 为 `adb` | gRPC 暂不可用时服务会通过 ADB 截图和点击。检查第 4.1 节的依赖、SDK 路径和账户是否与模拟器一致。安装缺失的 Python 包后重启服务。 |
+| 预览流量仍偏高 | 刷新旧版标签页并关闭多余连接。在 `/api/status` 检查 `quality` 和 `codec`。若为 `png`，检查第 4.1 节的 WebP 支持和浏览器解码能力。需要进一步节省带宽时使用 `--quality low`。 |
 | 指定 scrcpy 后仍为 `grpc` | 查看 `fallback_reason`。缺少服务端时执行 `python3 preview/scrcpy.py` 后重启服务。关闭旧标签页，使用支持 H.264 的浏览器通过 SSH 隧道或 HTTPS 访问。浏览器回退后可刷新重试。 |
 | 状态正常但浏览器一直显示正在重连 | 检查浏览器是否能连接 `/api/video`，以及反向代理能否转发 WebSocket。可用第 4.4 节的 SSH 隧道直接验证。 |
 | 模拟器启动超时或构建失败 | 按第 4.2 节检查 KVM。运行 `adb devices`，查看 `/tmp/hello-world-emulator.log` 和 `/tmp/hello-world-device-build.log`。首次下载依赖耗时较长时，先手动运行 `./gradlew assembleDebug`，成功后重启预览服务。 |
