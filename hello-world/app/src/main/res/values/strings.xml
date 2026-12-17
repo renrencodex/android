@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Hello World</string>
+    <string name="hello_world">Hello, World!</string>
+    <string name="tap_button">点击我</string>
+    <string name="tap_count">已点击 %1$d 次</string>
+    <string name="dialog_title">你好，世界！</string>
+    <string name="dialog_message">你已点击 %1$d 次。</string>
+    <string name="dialog_confirm">确定</string>
+</resources>

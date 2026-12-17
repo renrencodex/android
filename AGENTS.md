@@ -1,0 +1,27 @@
+# Android 工作区
+
+## 项目
+
+- `hello-world/` 是 Android App，应用 ID 为 `com.example.helloworld`。
+- 启动界面位于 `hello-world/app/src/main/kotlin/com/example/helloworld/MainActivity.kt`。
+- 界面文案位于 `hello-world/app/src/main/res/values/strings.xml`。
+- 完整的环境安装与开发说明见 `hello-world/README.md`。
+
+## 工具链与构建
+
+- 使用 JDK 17，Android SDK 位于 `/root/Android/Sdk`。
+- 在 `hello-world/` 目录执行 `./gradlew assembleDebug`。相对于本工作区，生成的 APK 位于 `hello-world/app/build/outputs/apk/debug/app-debug.apk`。
+- 项目使用 `compileSdk = 36` 和 `targetSdk = 36`。当前 Android CLI 模板生成的配置使用 37，但它要求的 `platforms/android-37` 包在此环境中不可用。调整 SDK 版本前，先确认对应包可用，并实际构建验证。
+- `hello-world/local.properties` 包含本机 SDK 的绝对路径，不应作为可移植的项目配置。
+
+## 浏览器交互预览
+
+- 浏览器交互预览在无界面的 Android 36 模拟器中运行真实 APK。在 `hello-world/` 目录执行 `python3 preview/device.py`，然后在本机浏览器打开 `http://127.0.0.1:8766/`；远程访问时使用端口转发。
+- 此功能需要 SDK 包 `emulator` 和 `system-images/android-36/default/x86_64`。服务会创建 `hello_world_api36` 虚拟设备、构建并安装 App，再将浏览器点击映射为模拟器点击。
+- 修改 App 界面时保持预览服务运行。源代码变化会触发重新构建和安装；完成前须确认 `/api/status` 返回 `ready: true` 且没有错误，查看 `/api/frame`，并在模拟器中验证改动后的交互。
+- 浏览器页面位于 `hello-world/preview/device.html`。它会刷新模拟器画面，并显示构建或设备错误；如果 App 离开前台，服务会重新打开它。
+- 默认只让交互服务监听本机回环地址；添加访问控制后才能将它暴露到网络。
+
+## 设备兼容性
+
+- APK 构建成功不代表它兼容 HarmonyOS NEXT 容器。用户的华为手机在打开此 APK 时显示过“出境易暂不支持此应用”。应先按出境易的安装限制处理，并核对具体设备和容器的结果，再决定是否修改 APK。

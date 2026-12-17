@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hello World · 模拟器</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #fff; font-family: system-ui, sans-serif; }
+    .phone { position: relative; width: min(340px, calc(100vw - 24px)); min-height: 550px; padding: 7px; border: 2px solid #1d2735; border-radius: 28px; background: #1d2735; box-shadow: 0 12px 32px #26354b33; }
+    img { display: none; width: 100%; height: auto; border-radius: 18px; touch-action: manipulation; cursor: pointer; }
+    .message { min-height: 530px; display: grid; place-items: center; padding: 20px; border-radius: 18px; background: #f5f5fa; color: #26354b; text-align: center; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .toast { display: none; position: absolute; left: 20px; right: 20px; bottom: 24px; padding: 10px; border-radius: 10px; background: #26354b; color: #fff; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="phone">
+    <img id="screen" alt="实际运行中的 Hello World App">
+    <div id="message" class="message">正在启动 Android 模拟器…</div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+  <script>
+    const screen = document.getElementById("screen");
+    const message = document.getElementById("message");
+    const toast = document.getElementById("toast");
+    let version = 0;
+    let frameReady = false;
+    let toastTimer;
+
+    function showTapError(text) {
+      toast.textContent = text;
+      toast.style.display = "block";
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.style.display = "none"; }, 3000);
+    }
+
+    async function refresh() {
+      try {
+        const response = await fetch("/api/status", {cache: "no-store"});
+        if (!response.ok) throw new Error("模拟器服务不可用");
+        const current = await response.json();
+        if (current.error || !current.ready || !current.width || !current.height) {
+          frameReady = false;
+          screen.style.display = "none";
+          message.style.display = "grid";
+          message.textContent = current.error || current.status;
+          version = 0;
+          return;
+        }
+        frameReady = true;
+        if (current.frame_version !== version) {
+          version = current.frame_version;
+          screen.src = `/api/frame?v=${version}`;
+        }
+      } catch (error) {
+        frameReady = false;
+        screen.style.display = "none";
+        message.style.display = "grid";
+        message.textContent = error.message;
+      } finally {
+        setTimeout(refresh, 700);
+      }
+    }
+
+    screen.addEventListener("load", () => {
+      if (!frameReady) return;
+      screen.style.display = "block";
+      message.style.display = "none";
+    });
+    screen.addEventListener("error", () => {
+      version = 0;
+      screen.style.display = "none";
+      message.style.display = "grid";
+      message.textContent = "屏幕加载失败，正在重试…";
+    });
+    screen.addEventListener("click", async event => {
+      const bounds = screen.getBoundingClientRect();
+      const x = (event.clientX - bounds.left) / bounds.width;
+      const y = (event.clientY - bounds.top) / bounds.height;
+      try {
+        const response = await fetch("/api/tap", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({x, y}),
+        });
+        if (!response.ok) showTapError(`点击失败（HTTP ${response.status}）`);
+      } catch (_) {
+        showTapError("点击失败：无法连接模拟器服务");
+      }
+    });
+    refresh();
+  </script>
+</body>
+</html>
